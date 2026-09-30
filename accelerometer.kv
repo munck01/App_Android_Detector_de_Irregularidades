@@ -1,0 +1,35 @@
+<MainLayout>:
+    orientation: "vertical"
+    padding: "20dp"
+    spacing: "15dp"
+
+    Label:
+        text: "ACELERÔMETRO"
+        font_size: "26sp"
+        bold: True
+        size_hint_y: None
+        height: "50dp"
+
+    Label:
+        text: "Eixo X: " + root.x_value
+        font_size: "20sp"
+
+    Label:
+        text: "Eixo Y: " + root.y_value
+        font_size: "20sp"
+
+    Label:
+        text: "Eixo Z: " + root.z_value
+        font_size: "20sp"
+
+    Label:
+        text: "Magnitude: " + root.magnitude
+        font_size: "20sp"
+
+    Widget:
+
+    Label:
+        text: root.status
+        font_size: "16sp"
+        size_hint_y: None
+        height: "40dp"
