@@ -1,35 +1,36 @@
-<MainLayout>:
+<AccelerometerScreen>:
     orientation: "vertical"
-    padding: "20dp"
-    spacing: "15dp"
+    padding: "12dp"
+    spacing: "8dp"
 
     Label:
-        text: "ACELERÔMETRO"
-        font_size: "26sp"
-        bold: True
+        id: lbl_status
+        text: "Iniciando..."
         size_hint_y: None
-        height: "50dp"
+        height: "35dp"
 
     Label:
-        text: "Eixo X: " + root.x_value
-        font_size: "20sp"
+        id: lbl_dados
+        text: "Aguardando acelerômetro..."
+        halign: "left"
+        valign: "middle"
+        text_size: self.width, None
 
     Label:
-        text: "Eixo Y: " + root.y_value
-        font_size: "20sp"
-
-    Label:
-        text: "Eixo Z: " + root.z_value
-        font_size: "20sp"
-
-    Label:
-        text: "Magnitude: " + root.magnitude
-        font_size: "20sp"
-
-    Widget:
-
-    Label:
-        text: root.status
-        font_size: "16sp"
+        id: lbl_magnitude
+        text: "Magnitude: —"
         size_hint_y: None
-        height: "40dp"
+        height: "35dp"
+
+    Label:
+        id: lbl_gps_status
+        text: "GPS: iniciando..."
+        size_hint_y: None
+        height: "35dp"
+
+    Label:
+        id: lbl_gps
+        text: "Latitude: —\nLongitude: —\nAltitude: —\nVelocidade GPS: —"
+        halign: "left"
+        valign: "middle"
+        text_size: self.width, None
