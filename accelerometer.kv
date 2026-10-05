@@ -1,36 +1,151 @@
+#:kivy 2.3.1
+
 <AccelerometerScreen>:
-    orientation: "vertical"
-    padding: "12dp"
-    spacing: "8dp"
+    orientation: 'vertical'
+    padding: dp(14), dp(12)
+    spacing: dp(9)
+
+    canvas.before:
+        Color:
+            rgba: 0.035, 0.045, 0.065, 1
+        Rectangle:
+            pos: self.pos
+            size: self.size
 
     Label:
-        id: lbl_status
-        text: "Iniciando..."
+        text: "MONITOR DE ACELERÔMETRO + GPS"
+        font_size: '21sp'
+        bold: True
         size_hint_y: None
-        height: "35dp"
+        height: dp(34)
+        color: 0.35, 0.78, 1, 1
 
     Label:
-        id: lbl_dados
-        text: "Aguardando acelerômetro..."
-        halign: "left"
-        valign: "middle"
+        text: "Teste dos dados recebidos pelo dispositivo"
+        font_size: '11sp'
+        size_hint_y: None
+        height: dp(18)
+        color: 0.55, 0.62, 0.70, 1
+
+    BoxLayout:
+        orientation: 'vertical'
+        padding: dp(12)
+        spacing: dp(6)
+        size_hint_y: 0.44
+        canvas.before:
+            Color:
+                rgba: 0.08, 0.105, 0.15, 1
+            RoundedRectangle:
+                pos: self.pos
+                size: self.size
+                radius: [dp(14),]
+
+        Label:
+            id: lbl_origem
+            text: "Status: inicializando..."
+            font_size: '12sp'
+            color: 0.65, 0.78, 0.88, 1
+            size_hint_y: None
+            height: dp(22)
+
+        Label:
+            id: lbl_acel_status
+            text: "Acelerômetro: aguardando dados"
+            font_size: '11sp'
+            color: 0.35, 0.95, 0.65, 1
+            size_hint_y: None
+            height: dp(20)
+
+        Label:
+            id: lbl_dados
+            text: "Eixo X: -- m/s²\nEixo Y: -- m/s²\nEixo Z: -- m/s²"
+            font_size: '16sp'
+            halign: 'left'
+            valign: 'middle'
+            text_size: self.width, self.height
+            color: 1, 1, 1, 1
+
+        Label:
+            id: lbl_magnitude
+            text: "Magnitude: -- m/s²"
+            font_size: '18sp'
+            bold: True
+            color: 0.45, 0.88, 0.52, 1
+            size_hint_y: None
+            height: dp(28)
+
+    BoxLayout:
+        orientation: 'vertical'
+        padding: dp(10)
+        spacing: dp(3)
+        size_hint_y: 0.34
+        canvas.before:
+            Color:
+                rgba: 0.065, 0.085, 0.12, 1
+            RoundedRectangle:
+                pos: self.pos
+                size: self.size
+                radius: [dp(14),]
+
+        Label:
+            text: "DADOS DO GPS"
+            font_size: '13sp'
+            bold: True
+            color: 0.35, 0.85, 1, 1
+            size_hint_y: None
+            height: dp(22)
+
+        Label:
+            id: lbl_gps
+            text: "GPS: inicializando..."
+            font_size: '11sp'
+            color: 0.88, 0.94, 1, 1
+            halign: 'left'
+            valign: 'middle'
+            text_size: self.width, self.height
+
+        Label:
+            id: lbl_gps_detalhes
+            text: "Fonte: --\nVelocidade: --\nLatitude: --\nLongitude: --\nAltitude: -- m\nVelocidade: --\nPrecisão: -- m\nTimestamp: --"
+            font_size: '10sp'
+            color: 0.68, 0.74, 0.82, 1
+            halign: 'left'
+            valign: 'top'
+            text_size: self.width, self.height
+
+    Button:
+        id: btn_gravar
+        text: "INICIAR COLETA"
+        font_size: '16sp'
+        bold: True
+        size_hint_y: None
+        height: dp(50)
+        background_normal: ''
+        background_color: 0.10, 0.45, 0.72, 1
+        on_release: root.alternar_gravacao()
+
+    ScrollView:
+        size_hint_y: 0.16
+        do_scroll_x: False
+        bar_width: dp(4)
+        Label:
+            id: lbl_registro
+            text: "Nenhuma coleta em andamento."
+            font_size: '10sp'
+            color: 0.72, 0.76, 0.82, 1
+            size_hint_y: None
+            text_size: self.width - dp(8), None
+            halign: 'left'
+            valign: 'top'
+            padding: dp(4), dp(4)
+            height: max(dp(30), self.texture_size[1] + dp(8))
+
+    Label:
+        id: lbl_caminho
+        text: ""
+        font_size: '9sp'
+        color: 0.48, 0.55, 0.63, 1
         text_size: self.width, None
-
-    Label:
-        id: lbl_magnitude
-        text: "Magnitude: —"
+        halign: 'center'
         size_hint_y: None
-        height: "35dp"
-
-    Label:
-        id: lbl_gps_status
-        text: "GPS: iniciando..."
-        size_hint_y: None
-        height: "35dp"
-
-    Label:
-        id: lbl_gps
-        text: "Latitude: —\nLongitude: —\nAltitude: —\nVelocidade GPS: —"
-        halign: "left"
-        valign: "middle"
-        text_size: self.width, None
+        height: dp(25)

@@ -1,147 +1,712 @@
 from kivy.app import App
 from kivy.uix.boxlayout import BoxLayout
 from kivy.clock import Clock
+from kivy.utils import platform
+from kivy.core.window import Window
 import math
-import random
-import sys
+import csv
+import os
+import time
+import traceback
 
-PLATAFORMA_ANDROID = sys.platform == "android"
+try:
+    from plyer import accelerometer
+    PLYER_ACEL_OK = True
+except Exception:
+    PLYER_ACEL_OK = False
 
-if PLATAFORMA_ANDROID:
-    try:
-        from plyer import accelerometer, gps
-    except ImportError:
-        PLATAFORMA_ANDROID = False
-
-if PLATAFORMA_ANDROID:
-    try:
-        from android.permissions import request_permissions, Permission
-    except ImportError:
-        request_permissions = None
+try:
+    from plyer import gps
+    PLYER_GPS_OK = True
+except Exception:
+    PLYER_GPS_OK = False
 
 
 class AccelerometerScreen(BoxLayout):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-
         self.sensor_ativo = False
         self.gps_ativo = False
-        self.lat = None
-        self.lon = None
-        self.alt = None
-        self.speed = None
+        self.gravando = False
+        self.arquivo = None
+        self.writer = None
+        self.caminho_temporario = None
+        self.inicio_gravacao = 0.0
+        self.total_amostras = 0
 
-        if PLATAFORMA_ANDROID:
-            self.iniciar_sensores()
-        else:
-            Clock.schedule_interval(self.simular_aceleracao, 1.0 / 20)
-            Clock.schedule_interval(self.simular_gps, 1.0)
-            self.ids.lbl_status.text = "Status: Simulação (PC)"
+        self.gps_lat = None
+        self.gps_lon = None
+        self.gps_alt = None
+        self.gps_speed = None
+        self.gps_accuracy = None
+        self.gps_timestamp = None
+        self.gps_source = "nenhuma"
+        self.gps_speed_source = "nenhuma"
 
+        self.last_speed_lat = None
+        self.last_speed_lon = None
+        self.last_speed_time = None
+        self.last_location_time = None
+        self.last_gps_error = ""
+        self._location_manager = None
+        self._gps_listener = None
+        self.last_csv_uri = None
+        self._gps_poll_event = None
+        self._last_android_location_ms = None
+
+        Clock.schedule_once(lambda dt: self.iniciar_sensores(), 0.2)
+        Clock.schedule_once(lambda dt: self.iniciar_gps(), 0.5)
+
+    # ---------- ACELERÔMETRO ----------
     def iniciar_sensores(self):
+        if not PLYER_ACEL_OK:
+            self.ids.lbl_origem.text = "Status: acelerômetro indisponível"
+            self.ids.lbl_dados.text = "Não foi possível carregar o acelerômetro."
+            return
         try:
-            if request_permissions:
-                request_permissions([
-                    Permission.ACCESS_FINE_LOCATION,
-                    Permission.ACCESS_COARSE_LOCATION
-                ])
-
             accelerometer.enable()
-            Clock.schedule_interval(self.get_acceleration, 1.0 / 20)
             self.sensor_ativo = True
-            self.ids.lbl_status.text = "Acelerômetro: ativo"
-        except Exception:
-            self.ids.lbl_status.text = "Acelerômetro: erro ao iniciar"
+            self.ids.lbl_origem.text = "Status: acelerômetro ativado"
+            Clock.schedule_interval(self.get_acceleration, 0.05)
+        except Exception as e:
+            self.ids.lbl_origem.text = "Status: erro no acelerômetro"
+            self.ids.lbl_dados.text = f"Erro: {e}"
+
+    # ---------- GPS / PERMISSÕES ----------
+    def iniciar_gps(self):
+        if platform != "android":
+            self.ids.lbl_gps.text = "GPS: disponível somente no Android"
+            return
+        if not PLYER_GPS_OK:
+            self.ids.lbl_gps.text = "GPS: Plyer indisponível"
 
         try:
-            gps.configure(
-                on_location=self.on_location,
-                on_status=self.on_gps_status
-            )
-            gps.start(minTime=1000, minDistance=0)
-            self.gps_ativo = True
-            self.ids.lbl_gps_status.text = "GPS: procurando sinal..."
-        except Exception:
-            self.ids.lbl_gps_status.text = "GPS: erro ao iniciar"
+            from android.permissions import request_permissions, Permission, check_permission
+            fine = check_permission(Permission.ACCESS_FINE_LOCATION)
+            coarse = check_permission(Permission.ACCESS_COARSE_LOCATION)
+            if not (fine or coarse):
+                self.ids.lbl_gps.text = "GPS: solicitando permissão..."
+                request_permissions(
+                    [Permission.ACCESS_FINE_LOCATION, Permission.ACCESS_COARSE_LOCATION],
+                    self._gps_permission_callback,
+                )
+                return
+            self._iniciar_gps_apos_permissao()
+        except Exception as e:
+            self.ids.lbl_gps.text = f"GPS: erro na permissão ({e})"
+            Clock.schedule_once(lambda dt: self._iniciar_gps_apos_permissao(), 0.5)
 
+    def _gps_permission_callback(self, permissions, grants):
+        try:
+            aceitou = any(bool(g) for g in grants)
+        except Exception:
+            aceitou = True
+        if aceitou:
+            self.ids.lbl_gps.text = "GPS: permissão aceita, iniciando..."
+            Clock.schedule_once(lambda dt: self._iniciar_gps_apos_permissao(), 0.3)
+        else:
+            self.ids.lbl_gps.text = "GPS: permissão de localização negada"
+
+    def _localizacao_ativa(self):
+        try:
+            from jnius import autoclass
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            Context = autoclass("android.content.Context")
+            LocationManager = autoclass("android.location.LocationManager")
+            activity = PythonActivity.mActivity
+            manager = activity.getSystemService(Context.LOCATION_SERVICE)
+            return bool(
+                manager.isProviderEnabled(LocationManager.GPS_PROVIDER)
+                or manager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+            )
+        except Exception:
+            return True
+
+    def _abrir_configuracoes_localizacao(self):
+        try:
+            from jnius import autoclass
+            Intent = autoclass("android.content.Intent")
+            Settings = autoclass("android.provider.Settings")
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            intent = Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+            PythonActivity.mActivity.startActivity(intent)
+            self.ids.lbl_gps.text = "GPS: ative a localização nas configurações e volte ao app."
+        except Exception as e:
+            self.ids.lbl_gps.text = f"GPS: erro ao abrir configurações ({e})"
+
+    def _iniciar_gps_apos_permissao(self):
+        if platform != "android":
+            return
+        try:
+            if not self._localizacao_ativa():
+                self.gps_ativo = False
+                self.ids.lbl_gps.text = "GPS: localização do celular está desligada."
+                Clock.schedule_once(lambda dt: self._abrir_configuracoes_localizacao(), 0.4)
+                return
+
+            from jnius import autoclass, PythonJavaClass, java_method
+            LocationManager = autoclass("android.location.LocationManager")
+            Context = autoclass("android.content.Context")
+            Looper = autoclass("android.os.Looper")
+
+            class LocationListener(PythonJavaClass):
+                __javainterfaces__ = ["android/location/LocationListener"]
+
+                def __init__(self, owner):
+                    super().__init__()
+                    self.owner = owner
+
+                @java_method("(Landroid/location/Location;)V")
+                def onLocationChanged(self, location):
+                    self.owner._receber_localizacao_android(location)
+
+                @java_method("(Ljava/lang/String;)V")
+                def onProviderEnabled(self, provider):
+                    Clock.schedule_once(lambda dt: self.owner._iniciar_gps_apos_permissao(), 0)
+
+                @java_method("(Ljava/lang/String;)V")
+                def onProviderDisabled(self, provider):
+                    self.owner.gps_ativo = False
+                    Clock.schedule_once(lambda dt: self.owner._atualizar_status_gps_desligado(), 0)
+
+                @java_method("(Ljava/lang/String;ILandroid/os/Bundle;)V")
+                def onStatusChanged(self, provider, status, extras):
+                    pass
+
+            self._gps_listener = LocationListener(self)
+            activity = autoclass("org.kivy.android.PythonActivity").mActivity
+            self._location_manager = activity.getSystemService(Context.LOCATION_SERVICE)
+
+            # Evita listeners duplicados quando o app volta das configurações.
+            try:
+                self._location_manager.removeUpdates(self._gps_listener)
+            except Exception:
+                pass
+
+            if self._gps_poll_event is not None:
+                try:
+                    self._gps_poll_event.cancel()
+                except Exception:
+                    pass
+                self._gps_poll_event = None
+
+            providers = []
+            for provider in (LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER):
+                try:
+                    if self._location_manager.isProviderEnabled(provider):
+                        self._location_manager.requestLocationUpdates(
+                            provider, 1000, 0.0, self._gps_listener, Looper.getMainLooper()
+                        )
+                        providers.append(provider)
+                except Exception:
+                    pass
+
+            # Última localização conhecida acelera a primeira resposta.
+            for provider in (LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER):
+                try:
+                    loc = self._location_manager.getLastKnownLocation(provider)
+                    if loc is not None:
+                        self._receber_localizacao_android(loc)
+                        break
+                except Exception:
+                    pass
+
+            if providers:
+                self.gps_ativo = True
+                self.ids.lbl_gps.text = "GPS: aguardando posição..."
+
+                # Alguns aparelhos/versões do Android podem entregar o primeiro
+                # callback e depois atrasar os próximos. O polling abaixo consulta
+                # a última posição conhecida continuamente, funcionando como
+                # complemento ao LocationListener.
+                self._gps_poll_event = Clock.schedule_interval(
+                    self._atualizar_gps_periodicamente, 1.0
+                )
+            else:
+                self.gps_ativo = False
+                self.ids.lbl_gps.text = "GPS: nenhum provedor disponível."
+
+            # Plyer continua como segunda fonte.
+            if PLYER_GPS_OK:
+                try:
+                    gps.configure(on_location=self.on_location, on_status=self.on_gps_status)
+                    gps.start(minTime=1000, minDistance=0)
+                except Exception:
+                    pass
+
+        except Exception as e:
+            self.gps_ativo = False
+            self.ids.lbl_gps.text = f"GPS: erro ao iniciar ({e})"
+
+    def _atualizar_gps_periodicamente(self, dt):
+        """Busca continuamente a posição mais recente do Android.
+
+        O LocationListener continua sendo a fonte principal. Esta consulta
+        periódica é uma segunda camada para aparelhos em que o callback nativo
+        fica sem novas chamadas depois da primeira localização.
+        """
+        if platform != "android" or not self.gps_ativo:
+            return
+
+        manager = self._location_manager
+        if manager is None:
+            return
+
+        try:
+            from jnius import autoclass
+            LocationManager = autoclass("android.location.LocationManager")
+
+            melhor = None
+            melhor_tempo = -1
+
+            for provider in (
+                LocationManager.GPS_PROVIDER,
+                LocationManager.NETWORK_PROVIDER,
+            ):
+                try:
+                    if not manager.isProviderEnabled(provider):
+                        continue
+                    location = manager.getLastKnownLocation(provider)
+                    if location is None:
+                        continue
+
+                    try:
+                        tempo = int(location.getTime())
+                    except Exception:
+                        tempo = 0
+
+                    if tempo > melhor_tempo:
+                        melhor = location
+                        melhor_tempo = tempo
+                except Exception:
+                    continue
+
+            if melhor is not None:
+                self._receber_localizacao_android(melhor)
+
+        except Exception as e:
+            self.last_gps_error = str(e)
+
+    def _atualizar_status_gps_desligado(self):
+        try:
+            self.ids.lbl_gps.text = "GPS: localização do celular está desligada."
+        except Exception:
+            pass
+
+    def verificar_gps_ao_voltar(self):
+        if platform != "android":
+            return
+        try:
+            from android.permissions import check_permission, Permission
+            fine = check_permission(Permission.ACCESS_FINE_LOCATION)
+            coarse = check_permission(Permission.ACCESS_COARSE_LOCATION)
+            if fine or coarse:
+                if self._localizacao_ativa():
+                    self._iniciar_gps_apos_permissao()
+                else:
+                    self.gps_ativo = False
+                    self._atualizar_status_gps_desligado()
+                    Clock.schedule_once(lambda dt: self._abrir_configuracoes_localizacao(), 0.2)
+        except Exception:
+            pass
+
+    def _receber_localizacao_android(self, location):
+        try:
+            now = time.time()
+
+            try:
+                location_ms = int(location.getTime())
+            except Exception:
+                location_ms = 0
+
+            # Não reprocessa a mesma posição que o polling encontrou.
+            if location_ms > 0 and location_ms <= (self._last_android_location_ms or 0):
+                return
+
+            lat = float(location.getLatitude())
+            lon = float(location.getLongitude())
+            alt = float(location.getAltitude()) if location.hasAltitude() else None
+            accuracy = float(location.getAccuracy()) if location.hasAccuracy() else None
+
+            speed = None
+            if location.hasSpeed():
+                speed = max(0.0, float(location.getSpeed()))
+                self.gps_speed_source = "sensor GPS"
+            else:
+                speed = self._calcular_velocidade_coordenadas(
+                    lat, lon, now, accuracy
+                )
+                if speed is not None:
+                    self.gps_speed_source = "calculada pelas coordenadas"
+
+            self.gps_lat = lat
+            self.gps_lon = lon
+            self.gps_alt = alt
+            self.gps_accuracy = accuracy
+            self.gps_source = "Android LocationManager"
+
+            if speed is not None:
+                self.gps_speed = speed
+
+            self.last_speed_lat = lat
+            self.last_speed_lon = lon
+            self.last_speed_time = now
+            self.last_location_time = now
+            self.gps_timestamp = (location_ms / 1000.0) if location_ms > 0 else now
+
+            if location_ms > 0:
+                self._last_android_location_ms = location_ms
+
+            Clock.schedule_once(lambda dt: self._atualizar_status_gps(), 0)
+        except Exception as e:
+            self.last_gps_error = str(e)
+
+    @staticmethod
+    def _distancia_m(lat1, lon1, lat2, lon2):
+        r = 6371000.0
+        p1 = math.radians(lat1)
+        p2 = math.radians(lat2)
+        dp = math.radians(lat2 - lat1)
+        dl = math.radians(lon2 - lon1)
+        a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+        return 2 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1 - a)))
+
+    def _calcular_velocidade_coordenadas(self, lat, lon, agora, accuracy=None):
+        """Calcula velocidade quando o Android/Plyer não fornece a velocidade."""
+        if (self.last_speed_lat is None or self.last_speed_lon is None
+                or self.last_speed_time is None):
+            return None
+
+        dt = agora - self.last_speed_time
+        if dt <= 0.2 or dt > 30.0:
+            return None
+
+        distancia = self._distancia_m(
+            self.last_speed_lat, self.last_speed_lon, lat, lon
+        )
+
+        # Pequenas oscilações do GPS parado são tratadas como 0 km/h.
+        if distancia <= 1.0:
+            return 0.0
+
+        return max(0.0, distancia / dt)
+
+    def _atualizar_status_gps(self):
+        try:
+            if self.gps_lat is None or self.gps_lon is None:
+                self.ids.lbl_gps.text = "GPS: aguardando localização..."
+                return
+            age = time.time() - self.gps_timestamp if self.gps_timestamp else 0
+            speed_kmh = self.gps_speed * 3.6 if self.gps_speed is not None else None
+            speed_txt = f"{self.gps_speed:.2f} m/s | {speed_kmh:.2f} km/h" if speed_kmh is not None else "--"
+            acc_txt = f"±{self.gps_accuracy:.1f} m" if self.gps_accuracy is not None else "--"
+            self.ids.lbl_gps.text = (
+                f"GPS: {self.gps_lat:.6f}, {self.gps_lon:.6f}\n"
+                f"Velocidade: {speed_txt} | Precisão: {acc_txt} | idade: {age:.1f}s"
+            )
+            self.ids.lbl_gps_detalhes.text = (
+                f"Fonte: {self.gps_source}\n"
+                f"Latitude: {self.gps_lat:.8f}\n"
+                f"Longitude: {self.gps_lon:.8f}\n"
+                f"Altitude: {self.fmt(self.gps_alt)} m\n"
+                f"Velocidade: {self.fmt(self.gps_speed)} m/s ({self.fmt(speed_kmh)} km/h)\n"
+                f"Fonte da velocidade: {self.gps_speed_source}\n"
+                f"Precisão: {self.fmt(self.gps_accuracy)} m\n"
+                f"Timestamp: {self.fmt(self.gps_timestamp)}"
+            )
+        except Exception:
+            pass
+
+    def on_location(self, **kwargs):
+        try:
+            agora = time.time()
+            self.gps_lat = float(kwargs.get("lat")) if kwargs.get("lat") is not None else self.gps_lat
+            self.gps_lon = float(kwargs.get("lon")) if kwargs.get("lon") is not None else self.gps_lon
+            self.gps_alt = float(kwargs.get("altitude")) if kwargs.get("altitude") is not None else self.gps_alt
+            self.gps_accuracy = float(kwargs.get("accuracy")) if kwargs.get("accuracy") is not None else self.gps_accuracy
+
+            if kwargs.get("speed") is not None:
+                self.gps_speed = max(0.0, float(kwargs.get("speed")))
+                self.gps_speed_source = "Plyer GPS"
+            elif self.gps_lat is not None and self.gps_lon is not None:
+                speed = self._calcular_velocidade_coordenadas(
+                    self.gps_lat, self.gps_lon, agora, self.gps_accuracy
+                )
+                if speed is not None:
+                    self.gps_speed = speed
+                    self.gps_speed_source = "calculada pelas coordenadas"
+
+            if self.gps_lat is not None and self.gps_lon is not None:
+                self.last_speed_lat = self.gps_lat
+                self.last_speed_lon = self.gps_lon
+                self.last_speed_time = agora
+
+            self.gps_timestamp = agora
+            self.gps_source = "Plyer GPS"
+            self.last_location_time = agora
+            self._atualizar_status_gps()
+        except Exception:
+            pass
+
+    def on_gps_status(self, stype, status):
+        try:
+            if status == "provider-disabled":
+                self.gps_ativo = False
+                self.ids.lbl_gps.text = "GPS: desativado"
+        except Exception:
+            pass
+
+    @staticmethod
+    def fmt(value):
+        if value is None:
+            return "--"
+        try:
+            return f"{float(value):.3f}"
+        except Exception:
+            return str(value)
+
+    # ---------- LEITURA / CSV ----------
     def get_acceleration(self, dt):
         if not self.sensor_ativo:
             return
+
         try:
-            val = accelerometer.acceleration
-            if val and val != (None, None, None):
-                self.atualizar_aceleracao(*val)
-            else:
-                self.ids.lbl_dados.text = "Aguardando acelerômetro..."
+            acceleration = accelerometer.acceleration
+
+            if not acceleration or len(acceleration) < 3:
+                return
+
+            if any(v is None for v in acceleration[:3]):
+                return
+
+            x, y, z = [float(v) for v in acceleration[:3]]
+            magnitude = math.sqrt(x*x + y*y + z*z)
+
+            self.ids.lbl_dados.text = (
+                f"Eixo X: {x:7.2f} m/s²\n"
+                f"Eixo Y: {y:7.2f} m/s²\n"
+                f"Eixo Z: {z:7.2f} m/s²"
+            )
+
+            self.ids.lbl_magnitude.text = (
+                f"Magnitude: {magnitude:.2f} m/s²"
+            )
+
+            self.ids.lbl_acel_status.text = (
+                "Acelerômetro: DADOS RECEBIDOS"
+            )
+
+            if self.gravando and self.writer:
+                tempo = time.time() - self.inicio_gravacao
+
+                self.writer.writerow([
+                    f"{tempo:.3f}",
+                    f"{x:.4f}",
+                    f"{y:.4f}",
+                    f"{z:.4f}",
+                    f"{magnitude:.4f}",
+                    "" if self.gps_lat is None else f"{self.gps_lat:.8f}",
+                    "" if self.gps_lon is None else f"{self.gps_lon:.8f}",
+                    "" if self.gps_alt is None else f"{self.gps_alt:.3f}",
+                    "" if self.gps_speed is None else f"{self.gps_speed:.4f}",
+                    "" if self.gps_accuracy is None else f"{self.gps_accuracy:.3f}",
+                ])
+
+                self.total_amostras += 1
+                self.arquivo.flush()
+
+                self.ids.lbl_registro.text = (
+                    f"Gravando: {self.total_amostras} amostras | "
+                    f"GPS: {'OK' if self.gps_lat is not None else 'aguardando'}"
+                )
+
+        except Exception as e:
+            self.ids.lbl_acel_status.text = (
+                "Acelerômetro: erro na leitura"
+            )
+
+            if not self.gravando:
+                self.ids.lbl_registro.text = (
+                    f"Erro na leitura: {e}"
+                )
+
+    def iniciar_gravacao(self):
+        if not self.sensor_ativo:
+            self.ids.lbl_registro.text = "Acelerômetro não está disponível."
+            return
+        try:
+            nome = time.strftime("acelerometro_gps_%Y%m%d_%H%M%S.csv")
+            app = App.get_running_app()
+            self.caminho_temporario = os.path.join(app.user_data_dir, nome)
+            self.arquivo = open(self.caminho_temporario, "w", newline="", encoding="utf-8")
+            self.writer = csv.writer(self.arquivo)
+            self.writer.writerow([
+                "tempo_s",
+                "aceleracao_x_m_s2",
+                "aceleracao_y_m_s2",
+                "aceleracao_z_m_s2",
+                "magnitude_m_s2",
+                "gps_latitude",
+                "gps_longitude",
+                "gps_altitude_m",
+                "gps_velocidade_m_s",
+                "gps_precisao_m"
+            ])
+            self.inicio_gravacao = time.time()
+            self.total_amostras = 0
+            self.gravando = True
+            self.ids.btn_gravar.text = "PARAR COLETA"
+            self.ids.lbl_registro.text = "Gravando: 0 amostras"
+        except Exception as e:
+            self.ids.lbl_registro.text = f"Erro ao criar arquivo: {e}"
+
+    def _salvar_csv_na_pasta_downloads(self):
+        if not self.caminho_temporario or not os.path.isfile(self.caminho_temporario):
+            return False
+        try:
+            nome = os.path.basename(self.caminho_temporario)
+            if platform != "android":
+                pasta = os.path.join(os.path.expanduser("~"), "Downloads", "RegistroGPS")
+                os.makedirs(pasta, exist_ok=True)
+                destino = os.path.join(pasta, nome)
+                with open(self.caminho_temporario, "rb") as src, open(destino, "wb") as dst:
+                    while True:
+                        bloco = src.read(1024 * 1024)
+                        if not bloco:
+                            break
+                        dst.write(bloco)
+                return destino
+
+            from jnius import autoclass
+            BuildVersion = autoclass("android.os.Build$VERSION")
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            ContentValues = autoclass("android.content.ContentValues")
+            Uri = autoclass("android.net.Uri")
+            Environment = autoclass("android.os.Environment")
+            activity = PythonActivity.mActivity
+            resolver = activity.getContentResolver()
+
+            if int(BuildVersion.SDK_INT) >= 29:
+                values = ContentValues()
+                values.put("_display_name", nome)
+                values.put("mime_type", "text/csv")
+                values.put("relative_path", "Download/RegistroGPS")
+                collection = Uri.parse("content://media/external/downloads")
+                uri = resolver.insert(collection, values)
+                if uri is None:
+                    return False
+                inp = open(self.caminho_temporario, "rb")
+                out = resolver.openOutputStream(uri)
+                try:
+                    while True:
+                        bloco = inp.read(1024 * 1024)
+                        if not bloco:
+                            break
+                        out.write(bloco)
+                    out.flush()
+                finally:
+                    inp.close()
+                    out.close()
+                self.last_csv_uri = uri
+                return "Downloads/RegistroGPS/"
+
+            pasta = os.path.join(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).getAbsolutePath(), "RegistroGPS")
+            os.makedirs(pasta, exist_ok=True)
+            destino = os.path.join(pasta, nome)
+            with open(self.caminho_temporario, "rb") as src, open(destino, "wb") as dst:
+                dst.write(src.read())
+            return destino
         except Exception:
-            self.ids.lbl_dados.text = "Erro na leitura do acelerômetro"
+            return False
 
-    def atualizar_aceleracao(self, x, y, z):
-        magnitude = math.sqrt(x**2 + y**2 + z**2)
-        self.ids.lbl_dados.text = (
-            f"Eixo X: {x:6.2f} m/s²\n"
-            f"Eixo Y: {y:6.2f} m/s²\n"
-            f"Eixo Z: {z:6.2f} m/s²"
-        )
-        self.ids.lbl_magnitude.text = f"Magnitude: {magnitude:.2f} m/s²"
+    def parar_gravacao(self):
+        self.gravando = False
+        try:
+            if self.arquivo:
+                self.arquivo.flush()
+                self.arquivo.close()
+            self.arquivo = None
+            self.writer = None
+            destino = self._salvar_csv_na_pasta_downloads()
+            if destino:
+                self.ids.lbl_caminho.text = "CSV salvo em: Downloads/RegistroGPS/"
+                self.ids.lbl_registro.text = f"Coleta salva: {self.total_amostras} amostras"
+            else:
+                self.ids.lbl_caminho.text = "CSV criado no app, mas não foi copiado."
+                self.ids.lbl_registro.text = "Falha ao copiar para Downloads/RegistroGPS"
+        except Exception as e:
+            self.ids.lbl_registro.text = f"Erro ao salvar: {e}\n{traceback.format_exc()}"
+        finally:
+            self.ids.btn_gravar.text = "INICIAR COLETA"
 
-    def on_location(self, **kwargs):
-        self.lat = kwargs.get("lat")
-        self.lon = kwargs.get("lon")
-        self.alt = kwargs.get("altitude")
-        self.speed = kwargs.get("speed")
+    def alternar_gravacao(self):
+        if self.gravando:
+            self.parar_gravacao()
+        else:
+            self.iniciar_gravacao()
 
-        lat = "—" if self.lat is None else f"{self.lat:.6f}"
-        lon = "—" if self.lon is None else f"{self.lon:.6f}"
-        alt = "—" if self.alt is None else f"{self.alt:.1f} m"
-        speed = "—" if self.speed is None else f"{self.speed:.2f} m/s"
-
-        self.ids.lbl_gps.text = (
-            f"Latitude: {lat}\n"
-            f"Longitude: {lon}\n"
-            f"Altitude: {alt}\n"
-            f"Velocidade GPS: {speed}"
-        )
-        self.ids.lbl_gps_status.text = "GPS: sinal recebido"
-
-    def on_gps_status(self, stype, status):
-        self.ids.lbl_gps_status.text = f"GPS: {status}"
-
-    def simular_aceleracao(self, dt):
-        x = random.uniform(-2.0, 2.0)
-        y = random.uniform(9.0, 10.5)
-        z = random.uniform(-1.0, 1.0)
-        self.atualizar_aceleracao(x, y, z)
-
-    def simular_gps(self, dt):
-        self.lat = -21.7642 + random.uniform(-0.0001, 0.0001)
-        self.lon = -43.3503 + random.uniform(-0.0001, 0.0001)
-        self.alt = 680.0
-        self.speed = random.uniform(0, 15)
-        self.on_location(
-            lat=self.lat,
-            lon=self.lon,
-            altitude=self.alt,
-            speed=self.speed
-        )
-
-    def on_stop(self):
-        if PLATAFORMA_ANDROID:
-            try:
-                if self.sensor_ativo:
-                    accelerometer.disable()
-            except Exception:
-                pass
-            try:
-                if self.gps_ativo:
-                    gps.stop()
-            except Exception:
-                pass
+    def disable_sensor(self):
+        try:
+            if self._gps_poll_event is not None:
+                self._gps_poll_event.cancel()
+                self._gps_poll_event = None
+        except Exception:
+            pass
+        try:
+            if self.gravando:
+                self.parar_gravacao()
+        except Exception:
+            pass
+        try:
+            if self.sensor_ativo:
+                accelerometer.disable()
+        except Exception:
+            pass
+        try:
+            if self._location_manager is not None and self._gps_listener is not None:
+                self._location_manager.removeUpdates(self._gps_listener)
+        except Exception:
+            pass
+        try:
+            if PLYER_GPS_OK:
+                gps.stop()
+        except Exception:
+            pass
 
 
 class AccelerometerApp(App):
+    def _ativar_tela_cheia_android(self):
+        if platform != "android":
+            return
+        try:
+            from jnius import autoclass
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            View = autoclass("android.view.View")
+            decor = PythonActivity.mActivity.getWindow().getDecorView()
+            flags = (
+                View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+            )
+            decor.setSystemUiVisibility(flags)
+        except Exception:
+            Window.fullscreen = True
+
     def build(self):
+        self._ativar_tela_cheia_android()
         return AccelerometerScreen()
+
+    def on_resume(self):
+        self._ativar_tela_cheia_android()
+        if hasattr(self, "screen"):
+            Clock.schedule_once(lambda dt: self.screen.verificar_gps_ao_voltar(), 0.5)
+
+    def on_stop(self):
+        if hasattr(self, "screen"):
+            self.screen.disable_sensor()
 
 
 if __name__ == "__main__":
