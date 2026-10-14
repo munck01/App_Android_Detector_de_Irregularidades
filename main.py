@@ -8,6 +8,7 @@ import csv
 import os
 import time
 import traceback
+import statistics
 
 try:
     from plyer import accelerometer
@@ -33,6 +34,25 @@ class AccelerometerScreen(BoxLayout):
         self.caminho_temporario = None
         self.inicio_gravacao = 0.0
         self.total_amostras = 0
+
+        # Estatísticas em tempo real por trechos de 10 metros.
+        self.segmento_tamanho_m = 10.0
+        self.distancia_acumulada_m = 0.0
+        self.ultimo_tempo_distancia = None
+        self.segmento_atual_id = 0
+        self.segmento_atual = None
+        self.segmentos_finalizados = []
+        self.caminho_resumo_temporario = None
+
+        # Filtro passa-alta de 1 Hz aplicado à magnitude da aceleração.
+        # RMS móvel calculado sobre as últimas 20 amostras filtradas.
+        self.hp_cutoff_hz = 1.0
+        self.rms_window_size = 20
+        self.hp_prev_input = {"x": None, "y": None, "z": None}
+        self.hp_prev_output = {"x": 0.0, "y": 0.0, "z": 0.0}
+        self.hp_prev_time = None
+        self.rms_window = []
+        self.rms_magnitude = None
 
         self.gps_lat = None
         self.gps_lon = None
@@ -465,6 +485,91 @@ class AccelerometerScreen(BoxLayout):
         except Exception:
             return str(value)
 
+    # ---------- SEGMENTAÇÃO POR DISTÂNCIA ----------
+    def _novo_segmento(self, segmento_id):
+        inicio = segmento_id * self.segmento_tamanho_m
+        return {
+            "segmento_id": segmento_id,
+            "distancia_inicio_m": inicio,
+            "distancia_fim_m": inicio + self.segmento_tamanho_m,
+            "rms_valores": [],
+            "velocidades": [],
+            "latitudes": [],
+            "longitudes": [],
+            "amostras": 0,
+        }
+
+    def _fechar_segmento_atual(self):
+        seg = self.segmento_atual
+        if not seg or seg["amostras"] == 0:
+            self.segmento_atual = None
+            return
+        vals = seg["rms_valores"]
+        if vals:
+            ordenados = sorted(vals)
+            p90 = ordenados[min(len(ordenados) - 1, math.ceil(0.90 * len(ordenados)) - 1)]
+            media = statistics.fmean(vals)
+            mediana = statistics.median(vals)
+            desvio = statistics.pstdev(vals) if len(vals) > 1 else 0.0
+        else:
+            media = mediana = desvio = p90 = None
+        velocidades = seg["velocidades"]
+        lats, lons = seg["latitudes"], seg["longitudes"]
+        self.segmentos_finalizados.append({
+            "segmento_id": seg["segmento_id"],
+            "distancia_inicio_m": seg["distancia_inicio_m"],
+            "distancia_fim_m": min(seg["distancia_fim_m"], self.distancia_acumulada_m),
+            "amostras": seg["amostras"],
+            "amostras_com_rms": len(vals),
+            "rms_medio_m_s2": media,
+            "rms_mediano_m_s2": mediana,
+            "rms_desvio_padrao_m_s2": desvio,
+            "rms_p90_m_s2": p90,
+            "velocidade_media_m_s": statistics.fmean(velocidades) if velocidades else None,
+            "latitude_media": statistics.fmean(lats) if lats else None,
+            "longitude_media": statistics.fmean(lons) if lons else None,
+        })
+        self.segmento_atual = None
+
+    def _registrar_amostra_segmento(self, rms, agora):
+        # Usa a velocidade fornecida pelo GPS (m/s), integrando-a no tempo.
+        if self.ultimo_tempo_distancia is not None:
+            dt = agora - self.ultimo_tempo_distancia
+            gps_recente = self.gps_timestamp is not None and (time.time() - self.gps_timestamp) <= 2.5
+            if 0 < dt <= 1.0 and gps_recente and self.gps_speed is not None:
+                self.distancia_acumulada_m += max(0.0, self.gps_speed) * dt
+        self.ultimo_tempo_distancia = agora
+        novo_id = int(self.distancia_acumulada_m // self.segmento_tamanho_m)
+        if self.segmento_atual is None:
+            self.segmento_atual_id = novo_id
+            self.segmento_atual = self._novo_segmento(novo_id)
+        elif novo_id != self.segmento_atual_id:
+            self._fechar_segmento_atual()
+            self.segmento_atual_id = novo_id
+            self.segmento_atual = self._novo_segmento(novo_id)
+        seg = self.segmento_atual
+        seg["amostras"] += 1
+        if rms is not None:
+            seg["rms_valores"].append(float(rms))
+        if self.gps_speed is not None and self.gps_timestamp is not None and (time.time() - self.gps_timestamp) <= 2.5:
+            seg["velocidades"].append(float(self.gps_speed))
+        if self.gps_lat is not None:
+            seg["latitudes"].append(float(self.gps_lat))
+        if self.gps_lon is not None:
+            seg["longitudes"].append(float(self.gps_lon))
+
+    def _gerar_csv_resumo_segmentos(self):
+        nome_base = os.path.basename(self.caminho_temporario or "coleta.csv")
+        nome = nome_base.replace(".csv", "_resumo_segmentos.csv")
+        self.caminho_resumo_temporario = os.path.join(App.get_running_app().user_data_dir, nome)
+        with open(self.caminho_resumo_temporario, "w", newline="", encoding="utf-8") as f:
+            campos = ["segmento_id", "distancia_inicio_m", "distancia_fim_m", "amostras", "amostras_com_rms", "rms_medio_m_s2", "rms_mediano_m_s2", "rms_desvio_padrao_m_s2", "rms_p90_m_s2", "velocidade_media_m_s", "latitude_media", "longitude_media"]
+            writer = csv.DictWriter(f, fieldnames=campos)
+            writer.writeheader()
+            for seg in self.segmentos_finalizados:
+                writer.writerow({k: ("" if seg.get(k) is None else f"{seg[k]:.6f}" if isinstance(seg.get(k), float) else seg.get(k)) for k in campos})
+        return self.caminho_resumo_temporario
+
     # ---------- LEITURA / CSV ----------
     def get_acceleration(self, dt):
         if not self.sensor_ativo:
@@ -472,63 +577,106 @@ class AccelerometerScreen(BoxLayout):
 
         try:
             acceleration = accelerometer.acceleration
-
             if not acceleration or len(acceleration) < 3:
                 return
-
             if any(v is None for v in acceleration[:3]):
                 return
 
             x, y, z = [float(v) for v in acceleration[:3]]
+            now = time.monotonic()
+            current = {"x": x, "y": y, "z": z}
+
+            # Filtro passa-alta IIR de primeira ordem, fc = 1 Hz,
+            # aplicado separadamente aos eixos X, Y e Z.
+            if self.hp_prev_time is None:
+                filtered = {"x": 0.0, "y": 0.0, "z": 0.0}
+            else:
+                sample_dt = now - self.hp_prev_time
+                if sample_dt <= 0:
+                    sample_dt = 0.05
+                rc = 1.0 / (2.0 * math.pi * self.hp_cutoff_hz)
+                alpha = rc / (rc + sample_dt)
+                filtered = {}
+                for axis in ("x", "y", "z"):
+                    previous_input = self.hp_prev_input[axis]
+                    previous_output = self.hp_prev_output[axis]
+                    if previous_input is None:
+                        filtered[axis] = 0.0
+                    else:
+                        filtered[axis] = alpha * (
+                            previous_output + current[axis] - previous_input
+                        )
+
+            self.hp_prev_input = current
+            self.hp_prev_output = filtered.copy()
+            self.hp_prev_time = now
+
+            # A magnitude é calculada DEPOIS de filtrar individualmente os eixos.
+            filtered_magnitude = math.sqrt(
+                filtered["x"] ** 2 + filtered["y"] ** 2 + filtered["z"] ** 2
+            )
             magnitude = math.sqrt(x*x + y*y + z*z)
+
+            # RMS móvel das últimas 20 amostras da magnitude filtrada.
+            self.rms_window.append(filtered_magnitude)
+            if len(self.rms_window) > self.rms_window_size:
+                self.rms_window.pop(0)
+
+            if len(self.rms_window) == self.rms_window_size:
+                self.rms_magnitude = math.sqrt(
+                    sum(value * value for value in self.rms_window)
+                    / self.rms_window_size
+                )
+                rms_text = f"RMS (20 amostras): {self.rms_magnitude:.4f} m/s²"
+            else:
+                self.rms_magnitude = None
+                rms_text = f"RMS: aguardando {self.rms_window_size - len(self.rms_window)} amostras"
 
             self.ids.lbl_dados.text = (
                 f"Eixo X: {x:7.2f} m/s²\n"
                 f"Eixo Y: {y:7.2f} m/s²\n"
                 f"Eixo Z: {z:7.2f} m/s²"
             )
+            self.ids.lbl_magnitude.text = f"Magnitude: {magnitude:.2f} m/s²"
+            if "lbl_rms" in self.ids:
+                self.ids.lbl_rms.text = rms_text
 
-            self.ids.lbl_magnitude.text = (
-                f"Magnitude: {magnitude:.2f} m/s²"
-            )
-
-            self.ids.lbl_acel_status.text = (
-                "Acelerômetro: DADOS RECEBIDOS"
-            )
+            self.ids.lbl_acel_status.text = "Acelerômetro: DADOS RECEBIDOS"
 
             if self.gravando and self.writer:
+                self._registrar_amostra_segmento(self.rms_magnitude, time.monotonic())
                 tempo = time.time() - self.inicio_gravacao
-
                 self.writer.writerow([
                     f"{tempo:.3f}",
                     f"{x:.4f}",
                     f"{y:.4f}",
                     f"{z:.4f}",
                     f"{magnitude:.4f}",
+                    f"{filtered['x']:.4f}",
+                    f"{filtered['y']:.4f}",
+                    f"{filtered['z']:.4f}",
+                    f"{filtered_magnitude:.4f}",
+                    "" if self.rms_magnitude is None else f"{self.rms_magnitude:.4f}",
                     "" if self.gps_lat is None else f"{self.gps_lat:.8f}",
                     "" if self.gps_lon is None else f"{self.gps_lon:.8f}",
                     "" if self.gps_alt is None else f"{self.gps_alt:.3f}",
                     "" if self.gps_speed is None else f"{self.gps_speed:.4f}",
                     "" if self.gps_accuracy is None else f"{self.gps_accuracy:.3f}",
+                    f"{self.distancia_acumulada_m:.3f}",
+                    str(self.segmento_atual_id),
+                    f"{self.distancia_acumulada_m - self.segmento_atual_id * self.segmento_tamanho_m:.3f}",
                 ])
-
                 self.total_amostras += 1
                 self.arquivo.flush()
-
                 self.ids.lbl_registro.text = (
                     f"Gravando: {self.total_amostras} amostras | "
                     f"GPS: {'OK' if self.gps_lat is not None else 'aguardando'}"
                 )
 
         except Exception as e:
-            self.ids.lbl_acel_status.text = (
-                "Acelerômetro: erro na leitura"
-            )
-
+            self.ids.lbl_acel_status.text = "Acelerômetro: erro na leitura"
             if not self.gravando:
-                self.ids.lbl_registro.text = (
-                    f"Erro na leitura: {e}"
-                )
+                self.ids.lbl_registro.text = f"Erro na leitura: {e}"
 
     def iniciar_gravacao(self):
         if not self.sensor_ativo:
@@ -546,30 +694,51 @@ class AccelerometerScreen(BoxLayout):
                 "aceleracao_y_m_s2",
                 "aceleracao_z_m_s2",
                 "magnitude_m_s2",
+                "aceleracao_x_filtrada_hp_1hz_m_s2",
+                "aceleracao_y_filtrada_hp_1hz_m_s2",
+                "aceleracao_z_filtrada_hp_1hz_m_s2",
+                "magnitude_filtrada_hp_1hz_m_s2",
+                "rms_magnitude_filtrada_hp_1hz_20_amostras_m_s2",
                 "gps_latitude",
                 "gps_longitude",
                 "gps_altitude_m",
                 "gps_velocidade_m_s",
-                "gps_precisao_m"
+                "gps_precisao_m",
+                "distancia_acumulada_estimada_m",
+                "segmento_id_10m",
+                "distancia_dentro_segmento_m"
             ])
             self.inicio_gravacao = time.time()
             self.total_amostras = 0
+            self.distancia_acumulada_m = 0.0
+            self.ultimo_tempo_distancia = None
+            self.segmento_atual_id = 0
+            self.segmento_atual = self._novo_segmento(0)
+            self.segmentos_finalizados = []
+            self.caminho_resumo_temporario = None
+            self.hp_prev_input = {"x": None, "y": None, "z": None}
+            self.hp_prev_output = {"x": 0.0, "y": 0.0, "z": 0.0}
+            self.hp_prev_time = None
+            self.rms_window = []
+            self.rms_magnitude = None
+            if "lbl_rms" in self.ids:
+                self.ids.lbl_rms.text = "RMS: aguardando 20 amostras"
             self.gravando = True
             self.ids.btn_gravar.text = "PARAR COLETA"
             self.ids.lbl_registro.text = "Gravando: 0 amostras"
         except Exception as e:
             self.ids.lbl_registro.text = f"Erro ao criar arquivo: {e}"
 
-    def _salvar_csv_na_pasta_downloads(self):
-        if not self.caminho_temporario or not os.path.isfile(self.caminho_temporario):
+    def _salvar_arquivo_na_pasta_downloads(self, caminho_origem):
+        if not caminho_origem or not os.path.isfile(caminho_origem):
             return False
         try:
-            nome = os.path.basename(self.caminho_temporario)
+            nome = os.path.basename(caminho_origem)
             if platform != "android":
                 pasta = os.path.join(os.path.expanduser("~"), "Downloads", "RegistroGPS")
                 os.makedirs(pasta, exist_ok=True)
                 destino = os.path.join(pasta, nome)
-                with open(self.caminho_temporario, "rb") as src, open(destino, "wb") as dst:
+                with open(caminho_origem, "rb") as src, open(destino, "wb") as dst:
                     while True:
                         bloco = src.read(1024 * 1024)
                         if not bloco:
@@ -595,7 +764,7 @@ class AccelerometerScreen(BoxLayout):
                 uri = resolver.insert(collection, values)
                 if uri is None:
                     return False
-                inp = open(self.caminho_temporario, "rb")
+                inp = open(caminho_origem, "rb")
                 out = resolver.openOutputStream(uri)
                 try:
                     while True:
@@ -613,11 +782,14 @@ class AccelerometerScreen(BoxLayout):
             pasta = os.path.join(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).getAbsolutePath(), "RegistroGPS")
             os.makedirs(pasta, exist_ok=True)
             destino = os.path.join(pasta, nome)
-            with open(self.caminho_temporario, "rb") as src, open(destino, "wb") as dst:
+            with open(caminho_origem, "rb") as src, open(destino, "wb") as dst:
                 dst.write(src.read())
             return destino
         except Exception:
             return False
+
+    def _salvar_csv_na_pasta_downloads(self):
+        return self._salvar_arquivo_na_pasta_downloads(self.caminho_temporario)
 
     def parar_gravacao(self):
         self.gravando = False
@@ -627,13 +799,22 @@ class AccelerometerScreen(BoxLayout):
                 self.arquivo.close()
             self.arquivo = None
             self.writer = None
-            destino = self._salvar_csv_na_pasta_downloads()
-            if destino:
-                self.ids.lbl_caminho.text = "CSV salvo em: Downloads/RegistroGPS/"
-                self.ids.lbl_registro.text = f"Coleta salva: {self.total_amostras} amostras"
+            # Fecha o último segmento e gera o segundo CSV (resumo estatístico).
+            self._fechar_segmento_atual()
+            caminho_resumo = self._gerar_csv_resumo_segmentos()
+            destino_bruto = self._salvar_arquivo_na_pasta_downloads(self.caminho_temporario)
+            destino_resumo = self._salvar_arquivo_na_pasta_downloads(caminho_resumo)
+            if destino_bruto and destino_resumo:
+                self.ids.lbl_caminho.text = "2 CSVs salvos em: Downloads/RegistroGPS/"
+                self.ids.lbl_registro.text = (f"Coleta salva: {self.total_amostras} amostras | "
+                                               f"{len(self.segmentos_finalizados)} segmentos | "
+                                               f"distância estimada: {self.distancia_acumulada_m:.1f} m")
+            elif destino_bruto:
+                self.ids.lbl_caminho.text = "CSV bruto salvo; falha ao salvar resumo de segmentos."
+                self.ids.lbl_registro.text = "A coleta foi salva, mas o resumo não foi copiado."
             else:
-                self.ids.lbl_caminho.text = "CSV criado no app, mas não foi copiado."
-                self.ids.lbl_registro.text = "Falha ao copiar para Downloads/RegistroGPS"
+                self.ids.lbl_caminho.text = "CSVs criados no app, mas não foram copiados."
+                self.ids.lbl_registro.text = "Falha ao copiar os arquivos para Downloads/RegistroGPS"
         except Exception as e:
             self.ids.lbl_registro.text = f"Erro ao salvar: {e}\n{traceback.format_exc()}"
         finally:
