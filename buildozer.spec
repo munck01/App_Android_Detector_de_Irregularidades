@@ -4,15 +4,15 @@ package.name = teste_acelerometro
 package.domain = org.tcc
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas
-version = 2.3.4
+version = 2.4.6
 
-requirements = python3==3.11.9,hostpython3==3.11.9,kivy==2.3.1,plyer,pyjnius
+requirements = python3==3.11.9,hostpython3==3.11.9,kivy==2.3.1,plyer,pyjnius,kivy_garden.mapview
 
 orientation = portrait
 services =
 icon.filename = %(source.dir)s/icon.png
 
-android.permissions = android.permission.VIBRATE,android.permission.ACCESS_FINE_LOCATION,android.permission.ACCESS_COARSE_LOCATION
+android.permissions = android.permission.VIBRATE,android.permission.ACCESS_FINE_LOCATION,android.permission.ACCESS_COARSE_LOCATION,android.permission.INTERNET
 
 android.api = 35
 android.minapi = 24

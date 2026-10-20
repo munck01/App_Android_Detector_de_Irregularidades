@@ -1,8 +1,39 @@
-# App_Android_Medidor_de_Qualidade_de_Estradas
-Aplicativo para medição e avaliação da qualidade de estradas usando o acelerômetro e gps nativos do disposivo móvel Android.
+# Teste Acelerometro 2.3
 
-Utilizando Python para a lógica e o framework Kivy, o app propõe utilizar o aceletrômetro e o gps do aparelho môvel para fazer a leitura da vibração do aparelho enquanto está dentro de um automóvel, preferencialmente posicionado no console central, e partir disso, realisar o processamento do sinal e avaliar a qualidade da estrada com uma nota de 0 a 100, sendo 0 uma estrada intransitável, e 100 uma estrada perfeita. Um próximo passo seria linkar essa avaliação com um aplicativo de mapas para classificar, utilizando o gps, as estradas como uma camada extra de informação no mapa.
+Baseado na versão 2.2 que já funciona no aparelho.
 
-O arquivo "icon.png" é apenas a imagem utilizada como ícone do aplicativo no dispositivo móvel.
+## Alterações
+- Interface reorganizada para mostrar os dados recebidos.
+- X, Y, Z e magnitude do acelerômetro visíveis.
+- Latitude, longitude, altitude, velocidade, precisão, timestamp e fonte do GPS visíveis.
+- Velocidade mostrada em m/s e km/h.
+- Se o Android não fornecer `Location.hasSpeed()`, a velocidade é estimada pela distância entre posições consecutivas.
+- GPS mantém `Plyer` e `LocationManager` via `pyjnius`.
+- Verificação da localização ligada/desligada e abertura das configurações do Android.
+- CSV continua sendo criado no diretório privado do app e copiado para `Downloads/RegistroGPS` usando MediaStore no Android 10+.
 
-Para gerar o APK, está sendo utilizado o "buildozer" no Google Collab, pois é necessário um ambiente Linux. O arquivo .spec serve para configuração do APK que será gerado. O arquivo .ipynb usado para geração do APK: [Build_APK_Funcionando.ipynb](https://github.com/user-attachments/files/32836047/Build_APK_Funcionando.ipynb)
+## Compilação no Google Colab
+
+```python
+!pip install buildozer cython==0.29.37
+!buildozer android clean
+!buildozer -v android debug
+!ls -lh bin/
+```
+
+O projeto não contém código Java explícito. `pyjnius` é usado apenas para acessar APIs do Android.
+
+
+## Versão 2.4.6 — estabilidade em coletas longas
+- Grava cada amostra diretamente em CSV no armazenamento privado do app; não mantém todo o histórico bruto na RAM.
+- Descarrega o arquivo para armazenamento aproximadamente a cada segundo para reduzir perda se houver encerramento inesperado.
+- Mantém a coleta do acelerômetro em 20 Hz; limita atualizações visuais a 4 por segundo e atualização do mapa a aproximadamente 1 por segundo.
+- Evita recalcular as cores de todos os marcadores a cada novo ponto.
+- Remove a aba Resultados; o botão SALVAR CSVs permanece na aba Coleta.
+- Mantém a exportação do CSV completo e do resumo dos segmentos de 10 m após parar a coleta.
+
+## Modos de coleta (v2.4.8)
+- **INICIAR COLETA COMPLETA**: registra amostras do acelerômetro e GPS em CSV privado, além de desenhar os pontos no mapa. Ao parar, use **SALVAR CSVs** para exportar os arquivos.
+- **TESTAR SOMENTE O MAPA**: calcula o RMS e desenha os pontos no mapa, mas não cria CSV nem mantém a lista de amostras brutas. As amostras de cada janela RMS são reutilizadas e descartadas normalmente.
+- Ambos os modos usam os filtros de mapa: velocidade mínima de 10 km/h, precisão GPS máxima de 15 m, idade máxima da localização de 3 s e distância mínima de 10 m entre pontos. O mapa mantém no máximo 500 marcadores visíveis.
+- Para evitar perda acidental, é necessário exportar uma coleta completa pendente antes de iniciar outro modo.

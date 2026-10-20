@@ -76,7 +76,7 @@
 
         Label:
             id: lbl_rms
-            text: "RMS: aguardando 20 amostras"
+            text: "RMS eixo Z: aguardando 20 amostras"
             font_size: '15sp'
             bold: True
             color: 1, 0.78, 0.30, 1
@@ -124,7 +124,7 @@
 
     Button:
         id: btn_gravar
-        text: "INICIAR COLETA"
+        text: "INICIAR COLETA COMPLETA"
         font_size: '16sp'
         bold: True
         size_hint_y: None
@@ -133,8 +133,27 @@
         background_color: 0.10, 0.45, 0.72, 1
         on_release: root.alternar_gravacao()
 
+    Button:
+        text: "TESTAR SOMENTE O MAPA"
+        font_size: '14sp'
+        bold: True
+        size_hint_y: None
+        height: dp(44)
+        background_normal: ''
+        background_color: 0.48, 0.32, 0.72, 1
+        on_release: root.iniciar_teste_mapa()
+
+    Button:
+        text: "SALVAR CSVs"
+        font_size: '13sp'
+        size_hint_y: None
+        height: dp(40)
+        background_normal: ''
+        background_color: 0.18, 0.52, 0.38, 1
+        on_release: root.salvar_csvs_sob_demanda()
+
     ScrollView:
-        size_hint_y: 0.16
+        size_hint_y: 0.13
         do_scroll_x: False
         bar_width: dp(4)
         Label:
