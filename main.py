@@ -63,7 +63,6 @@ class AccelerometerScreen(BoxLayout):
         self.sensor_ativo = False
         self.gps_ativo = False
         self.gravando = False
-        self.modo_coleta = "completa"
         self.arquivo = None
         self.writer = None
         self.caminho_temporario = None
@@ -81,14 +80,9 @@ class AccelerometerScreen(BoxLayout):
         self.ultimo_refresh_mapa = 0.0
         self._map_update_event = None
         self.map_markers = []
-        self.map_marker_records = []  # (marcador, RMS associado ao ponto)
+        self.map_marker_records = []  # (marcador, RMS médio do segmento, id do segmento)
         self.map_rms_values = []
         self.ultimo_ponto_mapa = None
-        # Só desenha pontos quando o veículo está realmente em movimento e o GPS é confiável.
-        self.velocidade_minima_mapa_kmh = 10.0
-        self.precisao_maxima_mapa_m = 15.0
-        self.idade_maxima_gps_mapa_s = 3.0
-        self.max_marcadores_mapa = 500
         self.map_view = None
         self.lbl_resultados = None
 
@@ -154,34 +148,34 @@ class AccelerometerScreen(BoxLayout):
         return os.path.join(os.path.dirname(os.path.abspath(__file__)), f"marcador_{cor}.png")
 
     def _classificar_cor_rms(self, rms, valores=None):
-        """Cores comparativas por quartis dos RMS observados na coleta (não são limites absolutos validados)."""
+        """Classificação absoluta preliminar pelo RMS médio do segmento de 10 m."""
         if rms is None:
             return "cinza"
-        valores = [float(v) for v in (valores if valores is not None else self.map_rms_values) if v is not None]
-        if not valores:
-            return "cinza"
-        ordenados = sorted(valores)
-        n = len(ordenados)
-        q1 = ordenados[max(0, math.ceil(0.25 * n) - 1)]
-        q2 = ordenados[max(0, math.ceil(0.50 * n) - 1)]
-        q3 = ordenados[max(0, math.ceil(0.75 * n) - 1)]
         valor = float(rms)
-        if valor <= q1:
-            return "verde"
-        if valor <= q2:
-            return "amarelo"
-        if valor <= q3:
-            return "laranja"
-        return "vermelho"
+        if valor <= 0.80:
+            return "verde"       # Bom: RMS <= 0,80 m/s²
+        if valor <= 1.05:
+            return "amarelo"     # Médio: 0,80 < RMS <= 1,05 m/s²
+        return "vermelho"       # Ruim: RMS > 1,05 m/s²
+
+    @staticmethod
+    def _nome_classe_rms(rms):
+        if rms is None:
+            return "Sem dados"
+        valor = float(rms)
+        if valor <= 0.80:
+            return "Bom"
+        if valor <= 1.05:
+            return "Médio"
+        return "Ruim"
 
     def _atualizar_cores_marcadores(self):
-        """Recalcula as cores dos pontos para que representem o RMS relativo da coleta."""
-        if not self.map_marker_records:
-            return
-        valores = [rms for _, rms in self.map_marker_records if rms is not None]
-        for marker, rms in self.map_marker_records:
+        """Atualiza os marcadores com o RMS médio calculado para seu segmento de 10 m."""
+        for registro in self.map_marker_records:
+            marker, rms, segmento_id = registro
             try:
-                marker.source = self._arquivo_icone_marcador(self._classificar_cor_rms(rms, valores))
+                marker.rms_value = None if rms is None else float(rms)
+                marker.source = self._arquivo_icone_marcador(self._classificar_cor_rms(rms))
             except Exception:
                 pass
 
@@ -217,18 +211,11 @@ class AccelerometerScreen(BoxLayout):
             if self.lbl_mapa_status:
                 self.lbl_mapa_status.text = (
                     f"GPS: {self.gps_lat:.6f}, {self.gps_lon:.6f} | "
-                    f"Vel.: {self.fmt(None if self.gps_speed is None else self.gps_speed * 3.6)} km/h | "
-                    f"Precisão: {self.fmt(self.gps_accuracy)} m | RMS: {self.fmt(self.rms_magnitude)} m/s²"
+                    f"RMS: {self.fmt(self.rms_magnitude)} m/s²"
                 )
 
-            # Marcadores apenas durante deslocamento, com posição recente e GPS confiável.
+            # Um ponto por deslocamento de pelo menos 10 m, alinhado aos segmentos avaliados.
             if not self.gravando or MapMarker is None:
-                return
-            if self.gps_speed is None or self.gps_speed * 3.6 < self.velocidade_minima_mapa_kmh:
-                return
-            if self.gps_accuracy is None or self.gps_accuracy > self.precisao_maxima_mapa_m:
-                return
-            if self.gps_timestamp is None or time.time() - self.gps_timestamp > self.idade_maxima_gps_mapa_s:
                 return
             atual = (float(self.gps_lat), float(self.gps_lon))
             if self.ultimo_ponto_mapa is not None:
@@ -238,26 +225,23 @@ class AccelerometerScreen(BoxLayout):
                 )
                 if distancia < 10.0:
                     return
-            rms_ponto = self.rms_magnitude
-            if rms_ponto is not None:
-                self.map_rms_values.append(float(rms_ponto))
-                # Mantém histórico de cores limitado; evita crescimento de memória em coletas longas.
-                if len(self.map_rms_values) > self.max_marcadores_mapa:
-                    self.map_rms_values.pop(0)
-            cor = self._classificar_cor_rms(rms_ponto, self.map_rms_values)
+            # O marcador começa sem classificação definitiva; ao fechar o segmento,
+            # recebe o RMS médio do segmento de 10 m correspondente.
+            segmento_id_marcador = self.segmento_atual_id
+            rms_ponto = None
             marker = RMSMapMarker(
-                rms_value=None if rms_ponto is None else float(rms_ponto),
+                rms_value=None,
                 lat=atual[0], lon=atual[1],
-                source=self._arquivo_icone_marcador(cor),
+                source=self._arquivo_icone_marcador("cinza"),
                 size=(10, 10), size_hint=(None, None)
             )
             marker.anchor_x = 0.5
             marker.anchor_y = 0.5
             self.map_view.add_marker(marker)
             self.map_markers.append(marker)
-            self.map_marker_records.append((marker, rms_ponto))
+            self.map_marker_records.append((marker, rms_ponto, segmento_id_marcador))
             self.ultimo_ponto_mapa = atual
-            while len(self.map_markers) > self.max_marcadores_mapa:
+            while len(self.map_markers) > 500:
                 antigo = self.map_markers.pop(0)
                 try:
                     self.map_view.remove_marker(antigo)
@@ -748,6 +732,7 @@ class AccelerometerScreen(BoxLayout):
             desvio = statistics.pstdev(vals) if len(vals) > 1 else 0.0
         else:
             media = mediana = desvio = p90 = None
+        classe = self._nome_classe_rms(media)
         self.segmentos_finalizados.append({
             "segmento_id": seg["segmento_id"],
             "distancia_inicio_m": seg["distancia_inicio_m"],
@@ -755,6 +740,7 @@ class AccelerometerScreen(BoxLayout):
             "amostras": seg["amostras"],
             "amostras_com_rms": len(vals),
             "rms_medio_m_s2": media,
+            "classe_pavimento": classe,
             "rms_mediano_m_s2": mediana,
             "rms_desvio_padrao_m_s2": desvio,
             "rms_p90_m_s2": p90,
@@ -762,6 +748,20 @@ class AccelerometerScreen(BoxLayout):
             "latitude_media": seg["latitude_soma"] / seg["latitude_n"] if seg["latitude_n"] else None,
             "longitude_media": seg["longitude_soma"] / seg["longitude_n"] if seg["longitude_n"] else None,
         })
+        # Quando o segmento termina, substitui o valor provisório do marcador
+        # pelo RMS médio do segmento e aplica a classe absoluta.
+        for registro in self.map_marker_records:
+            marker, _, marcador_segmento_id = registro
+            if marcador_segmento_id == seg["segmento_id"]:
+                try:
+                    marker.rms_value = media
+                    marker.source = self._arquivo_icone_marcador(self._classificar_cor_rms(media))
+                except Exception:
+                    pass
+        self.map_marker_records = [
+            (marker, media if marcador_segmento_id == seg["segmento_id"] else rms, marcador_segmento_id)
+            for marker, rms, marcador_segmento_id in self.map_marker_records
+        ]
         self.segmento_atual = None
 
     def _registrar_amostra_segmento(self, rms, agora):
@@ -783,10 +783,7 @@ class AccelerometerScreen(BoxLayout):
         seg = self.segmento_atual
         seg["amostras"] += 1
         if rms is not None:
-            # Limita o histórico em RAM por segmento; o CSV bruto continua completo a 20 Hz.
-            # Sem limite, ficar parado por muito tempo acumulava listas enormes e podia fechar o app.
-            if len(seg["rms_valores"]) < 500:
-                seg["rms_valores"].append(float(rms))
+            seg["rms_valores"].append(float(rms))
         if self.gps_speed is not None and self.gps_timestamp is not None and (time.time() - self.gps_timestamp) <= 2.5:
             seg["velocidade_soma"] += float(self.gps_speed)
             seg["velocidade_n"] += 1
@@ -802,7 +799,7 @@ class AccelerometerScreen(BoxLayout):
         nome = nome_base.replace(".csv", "_resumo_segmentos.csv")
         self.caminho_resumo_temporario = os.path.join(App.get_running_app().user_data_dir, nome)
         with open(self.caminho_resumo_temporario, "w", newline="", encoding="utf-8") as f:
-            campos = ["segmento_id", "distancia_inicio_m", "distancia_fim_m", "amostras", "amostras_com_rms", "rms_medio_m_s2", "rms_mediano_m_s2", "rms_desvio_padrao_m_s2", "rms_p90_m_s2", "velocidade_media_m_s", "latitude_media", "longitude_media"]
+            campos = ["segmento_id", "distancia_inicio_m", "distancia_fim_m", "amostras", "amostras_com_rms", "rms_medio_m_s2", "classe_pavimento", "rms_mediano_m_s2", "rms_desvio_padrao_m_s2", "rms_p90_m_s2", "velocidade_media_m_s", "latitude_media", "longitude_media"]
             writer = csv.DictWriter(f, fieldnames=campos)
             writer.writeheader()
             for seg in self.segmentos_finalizados:
@@ -885,8 +882,7 @@ class AccelerometerScreen(BoxLayout):
                 self.proxima_atualizacao_ui = now + 0.25
 
             if self.gravando:
-                if self.modo_coleta == "completa":
-                    self._registrar_amostra_segmento(self.rms_magnitude, time.monotonic())
+                self._registrar_amostra_segmento(self.rms_magnitude, time.monotonic())
                 tempo = time.time() - self.inicio_gravacao
                 linha = [
                     f"{tempo:.3f}", f"{x:.4f}", f"{y:.4f}", f"{z:.4f}", f"{magnitude:.4f}",
@@ -900,7 +896,7 @@ class AccelerometerScreen(BoxLayout):
                     f"{self.distancia_acumulada_m:.3f}", str(self.segmento_atual_id),
                     f"{self.distancia_acumulada_m - self.segmento_atual_id * self.segmento_tamanho_m:.3f}"
                 ]
-                if self.modo_coleta == "completa" and self.writer_coleta is not None:
+                if self.writer_coleta is not None:
                     self.writer_coleta.writerow(linha)
                     self.linhas_desde_flush += 1
                     # Força os dados ao armazenamento aproximadamente a cada segundo.
@@ -921,19 +917,15 @@ class AccelerometerScreen(BoxLayout):
             if not self.gravando:
                 self.ids.lbl_registro.text = f"Erro na leitura: {e}"
 
-    def iniciar_gravacao(self, modo="completa"):
+    def iniciar_gravacao(self):
         if not self.sensor_ativo:
             self.ids.lbl_registro.text = "Acelerômetro não está disponível."
             return
         try:
             # Não sobrescreve uma coleta anterior ainda não exportada.
-            if self.gravando:
-                self.ids.lbl_registro.text = "Já existe uma sessão em andamento. Pare-a antes de iniciar outra."
-                return
             if getattr(self, "coleta_pendente_exportacao", False):
                 self.ids.lbl_registro.text = "Salve a coleta anterior antes de iniciar outra, para não perder os dados."
                 return
-            self.modo_coleta = modo
             self.nome_csv_atual = time.strftime("acelerometro_gps_%Y%m%d_%H%M%S.csv")
             self._limpar_marcadores_mapa()
             self.dados_brutos = []
@@ -951,23 +943,19 @@ class AccelerometerScreen(BoxLayout):
             self.rms_window = []
             self.rms_magnitude = None
             self.proxima_atualizacao_status = 0.0
-            self.caminho_temporario = None
-            self.arquivo_coleta = None
-            self.writer_coleta = None
-            if modo == "completa":
-                app = App.get_running_app()
-                self.caminho_temporario = os.path.join(app.user_data_dir, self.nome_csv_atual)
-                campos = ["tempo_s", "aceleracao_x_m_s2", "aceleracao_y_m_s2", "aceleracao_z_m_s2", "magnitude_m_s2", "aceleracao_x_filtrada_hp_1hz_m_s2", "aceleracao_y_filtrada_hp_1hz_m_s2", "aceleracao_z_filtrada_hp_1hz_m_s2", "magnitude_filtrada_hp_1hz_m_s2", "rms_eixo_z_filtrado_hp_1hz_20_amostras_m_s2", "gps_latitude", "gps_longitude", "gps_altitude_m", "gps_velocidade_m_s", "gps_precisao_m", "distancia_acumulada_estimada_m", "segmento_id_10m", "distancia_dentro_segmento_m"]
-                self.arquivo_coleta = open(self.caminho_temporario, "w", newline="", encoding="utf-8")
-                self.writer_coleta = csv.writer(self.arquivo_coleta)
-                self.writer_coleta.writerow(campos)
-                self.arquivo_coleta.flush()
-                self.linhas_desde_flush = 0
-                self.ultimo_flush = time.monotonic()
-                self.coleta_pendente_exportacao = True
+            app = App.get_running_app()
+            self.caminho_temporario = os.path.join(app.user_data_dir, self.nome_csv_atual)
+            campos = ["tempo_s", "aceleracao_x_m_s2", "aceleracao_y_m_s2", "aceleracao_z_m_s2", "magnitude_m_s2", "aceleracao_x_filtrada_hp_1hz_m_s2", "aceleracao_y_filtrada_hp_1hz_m_s2", "aceleracao_z_filtrada_hp_1hz_m_s2", "magnitude_filtrada_hp_1hz_m_s2", "rms_eixo_z_filtrado_hp_1hz_20_amostras_m_s2", "gps_latitude", "gps_longitude", "gps_altitude_m", "gps_velocidade_m_s", "gps_precisao_m", "distancia_acumulada_estimada_m", "segmento_id_10m", "distancia_dentro_segmento_m"]
+            self.arquivo_coleta = open(self.caminho_temporario, "w", newline="", encoding="utf-8")
+            self.writer_coleta = csv.writer(self.arquivo_coleta)
+            self.writer_coleta.writerow(campos)
+            self.arquivo_coleta.flush()
+            self.linhas_desde_flush = 0
+            self.ultimo_flush = time.monotonic()
+            self.coleta_pendente_exportacao = True
             self.gravando = True
-            self.ids.btn_gravar.text = "PARAR COLETA COMPLETA" if modo == "completa" else "PARAR TESTE DO MAPA"
-            self.ids.lbl_registro.text = ("Coleta completa iniciada. Dados serão registrados em CSV." if modo == "completa" else "Teste do mapa iniciado. Amostras temporárias não serão salvas em CSV.")
+            self.ids.btn_gravar.text = "PARAR COLETA"
+            self.ids.lbl_registro.text = "Coleta iniciada. Todos os dados estão sendo registrados em arquivo."
             self.ids.lbl_caminho.text = ""
         except Exception as e:
             self.gravando = False
@@ -1041,42 +1029,30 @@ class AccelerometerScreen(BoxLayout):
         return self._salvar_arquivo_na_pasta_downloads(self.caminho_temporario)
 
     def parar_gravacao(self):
-        modo_finalizado = self.modo_coleta
         self.gravando = False
         try:
-            if modo_finalizado == "completa":
-                self._fechar_segmento_atual()
+            self._fechar_segmento_atual()
             if self.arquivo_coleta is not None:
                 self.arquivo_coleta.flush()
                 self.arquivo_coleta.close()
             self.arquivo_coleta = None
             self.writer_coleta = None
             self._atualizar_cores_marcadores()
-            if modo_finalizado == "completa":
-                self.ids.lbl_registro.text = (
-                    f"Coleta completa parada: {self.total_amostras} amostras | "
-                    f"{len(self.segmentos_finalizados)} segmentos. Toque em SALVAR CSVs para exportar."
-                )
-                self.ids.lbl_caminho.text = "Dados registrados no armazenamento do app; aguardando exportação."
-            else:
-                self.ids.lbl_registro.text = f"Teste do mapa finalizado: {len(self.map_markers)} marcadores visíveis. Nenhum CSV foi criado."
-                self.ids.lbl_caminho.text = "Teste do mapa: dados temporários descartados."
+            self.ids.lbl_registro.text = (
+                f"Coleta parada: {self.total_amostras} amostras | "
+                f"{len(self.segmentos_finalizados)} segmentos. Toque em SALVAR CSVs para exportar."
+            )
+            self.ids.lbl_caminho.text = "Dados registrados com segurança no armazenamento do app; aguardando exportação."
         except Exception as e:
             self.ids.lbl_registro.text = f"Erro ao finalizar coleta: {e}"
         finally:
-            self.ids.btn_gravar.text = "INICIAR COLETA COMPLETA"
-
-    def iniciar_teste_mapa(self):
-        if self.gravando:
-            self.ids.lbl_registro.text = "Pare a sessão atual antes de iniciar outro modo."
-            return
-        self.iniciar_gravacao(modo="mapa")
+            self.ids.btn_gravar.text = "INICIAR COLETA"
 
     def alternar_gravacao(self):
         if self.gravando:
             self.parar_gravacao()
         else:
-            self.iniciar_gravacao(modo="completa")
+            self.iniciar_gravacao()
 
     def disable_sensor(self):
         try:

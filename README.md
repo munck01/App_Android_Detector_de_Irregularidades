@@ -32,8 +32,9 @@ O projeto não contém código Java explícito. `pyjnius` é usado apenas para a
 - Remove a aba Resultados; o botão SALVAR CSVs permanece na aba Coleta.
 - Mantém a exportação do CSV completo e do resumo dos segmentos de 10 m após parar a coleta.
 
-## Modos de coleta (v2.4.8)
-- **INICIAR COLETA COMPLETA**: registra amostras do acelerômetro e GPS em CSV privado, além de desenhar os pontos no mapa. Ao parar, use **SALVAR CSVs** para exportar os arquivos.
-- **TESTAR SOMENTE O MAPA**: calcula o RMS e desenha os pontos no mapa, mas não cria CSV nem mantém a lista de amostras brutas. As amostras de cada janela RMS são reutilizadas e descartadas normalmente.
-- Ambos os modos usam os filtros de mapa: velocidade mínima de 10 km/h, precisão GPS máxima de 15 m, idade máxima da localização de 3 s e distância mínima de 10 m entre pontos. O mapa mantém no máximo 500 marcadores visíveis.
-- Para evitar perda acidental, é necessário exportar uma coleta completa pendente antes de iniciar outro modo.
+
+## Versão 2.4.8 — classificação absoluta preliminar por segmento
+- Classifica o RMS médio de cada segmento de 10 m com limites fixos: Bom (RMS <= 0,80 m/s²), Médio (0,80 < RMS <= 1,05 m/s²) e Ruim (RMS > 1,05 m/s²).
+- O CSV de resumo dos segmentos inclui a coluna `classe_pavimento`.
+- Os marcadores do mapa são atualizados com o RMS médio do segmento correspondente quando o segmento é finalizado.
+- Os limites são experimentais e devem ser reavaliados após novas coletas, especialmente em velocidades semelhantes.

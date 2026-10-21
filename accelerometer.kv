@@ -124,7 +124,7 @@
 
     Button:
         id: btn_gravar
-        text: "INICIAR COLETA COMPLETA"
+        text: "INICIAR COLETA"
         font_size: '16sp'
         bold: True
         size_hint_y: None
@@ -132,16 +132,6 @@
         background_normal: ''
         background_color: 0.10, 0.45, 0.72, 1
         on_release: root.alternar_gravacao()
-
-    Button:
-        text: "TESTAR SOMENTE O MAPA"
-        font_size: '14sp'
-        bold: True
-        size_hint_y: None
-        height: dp(44)
-        background_normal: ''
-        background_color: 0.48, 0.32, 0.72, 1
-        on_release: root.iniciar_teste_mapa()
 
     Button:
         text: "SALVAR CSVs"
