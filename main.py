@@ -6,7 +6,9 @@ from kivy.uix.button import Button
 from kivy.uix.spinner import Spinner
 from kivy.uix.textinput import TextInput
 from kivy.uix.gridlayout import GridLayout
-from kivy.clock import Clock
+from kivy.uix.filechooser import FileChooserListView
+import io
+from kivy.clock import Clock, mainthread
 from kivy.utils import platform
 from kivy.core.window import Window
 import math
@@ -46,12 +48,17 @@ class AccelerometerScreen(BoxLayout):
     # Disponível antes de o Kivy aplicar as regras do arquivo KV.
     gravando = BooleanProperty(False)
 
-    JANELA_MEDIA = 20
-    JANELA_ENERGIA = 20
+    # Parâmetros experimentais de detecção: média móvel de 10 amostras
+    # e energia de 5 amostras, sem normalização.
+    JANELA_MEDIA = 10
+    JANELA_ENERGIA = 5
     GPS_IDADE_MAX_MAPA_S = 5.0
     DISTANCIA_MINIMA_PONTO_M = 2.0
     GPS_PREFERENCIA_GPS_ACURACIA_M = 10.0
     MAX_PONTOS_MAPA = 1500
+    LOTE_MARCADORES_MAPA = 25
+    INTERVALO_LOTE_MAPA_S = 0.02
+    CODIGO_SELECAO_CSV = 2678
 
     CORES_NOTAS = {
         0: ("sem marcador", None),
@@ -86,8 +93,9 @@ class AccelerometerScreen(BoxLayout):
         # Controle temporal da aquisição bruta.
         self.ultimo_tempo_amostra = None
 
-        # Processamento em tempo real: média móvel de 20 amostras e energia
-        # da sequência corrigida em outra janela móvel de 20 amostras.
+        # Processamento em tempo real (parâmetros experimentais 10/5):
+        # média móvel da magnitude com 10 amostras e energia da sequência
+        # corrigida em janela móvel de 5 amostras, sem normalização.
         self.janela_magnitude = deque(maxlen=self.JANELA_MEDIA)
         self.janela_corrigida = deque(maxlen=self.JANELA_ENERGIA)
         self.ultima_media_movel = None
@@ -102,6 +110,18 @@ class AccelerometerScreen(BoxLayout):
         self._map_popup = None
         self._map_view = None
         self._map_markers = []
+        # O popup/mapa e os marcadores permanecem em memória ao fechar a janela.
+        # Assim, reabrir o mesmo conjunto não exige reconstruir os widgets.
+        self._map_dataset_key = None
+        self._map_points_source = None
+        self._map_build_queue = []
+        self._map_build_index = 0
+        self._map_build_event = None
+        self._map_summary_label = None
+        self._map_current_title = "Mapa de irregularidade do pavimento"
+        self._pontos_csv_importado = []
+        self._csv_picker_activity = None
+        self._csv_picker_popup = None
         self._ultimo_gps_processado_mapa = None
         self._ultima_coord_mapa = None
         self._gps_corrector = LocalTrajectoryCorrector() if LocalTrajectoryCorrector else None
@@ -110,7 +130,7 @@ class AccelerometerScreen(BoxLayout):
         # Metadados definidos pelo pesquisador antes de cada passagem.
         self.metadados_coleta = {
             "qualidade_estrada": "média",
-            "velocidade_planejada_kmh": "45",
+            "velocidade_planejada_kmh": "40",
             "geometria_trecho": "plano e reto",
             "numero_passagem": "1",
             "id_trecho": "",
@@ -256,7 +276,7 @@ class AccelerometerScreen(BoxLayout):
         grid = GridLayout(cols=2, spacing=6, size_hint_y=None, row_default_height=42, row_force_default=True)
         campos = [
             ("Qualidade avaliada", "qualidade_estrada", ["boa", "média", "ruim"]),
-            ("Velocidade planejada", "velocidade_planejada_kmh", ["30", "45", "60", "variável/outro"]),
+            ("Velocidade planejada", "velocidade_planejada_kmh", ["30", "40", "45", "60", "variável/outro"]),
             ("Tipo do trecho", "geometria_trecho", ["plano e reto", "subida", "descida", "curva", "misto"]),
             ("Número da passagem", "numero_passagem", ["1", "2", "3", "4", "5", "outra"]),
             ("Posição do celular", "posicao_celular", ["suporte fixo", "painel", "console", "assento", "outra"]),
@@ -759,15 +779,15 @@ class AccelerometerScreen(BoxLayout):
     def classificar_energia(cls, energia):
         if energia is None or not math.isfinite(energia):
             return None
-        if energia <= 20.0:
+        if energia <= 5.0:
             return 0
-        if energia <= 40.0:
+        if energia <= 10.0:
             return 1
-        if energia <= 60.0:
+        if energia <= 15.0:
             return 2
-        if energia <= 80.0:
+        if energia <= 20.0:
             return 3
-        if energia <= 100.0:
+        if energia <= 25.0:
             return 4
         return 5
 
@@ -824,6 +844,7 @@ class AccelerometerScreen(BoxLayout):
         self._ultimo_gps_processado_mapa = None
         self._ultima_coord_mapa = None
         self._gps_ajustes_por_timestamp = {}
+        self._cancelar_lote_marcadores()
         if self._gps_corrector is not None:
             self._gps_corrector.reset()
         if self._map_view is not None:
@@ -833,6 +854,13 @@ class AccelerometerScreen(BoxLayout):
                 except Exception:
                     pass
         self._map_markers = []
+        # Invalida o cache visual. O MapView pode continuar aberto, mas a
+        # próxima solicitação de mapa selecionará e construirá o novo conjunto.
+        self._map_dataset_key = None
+        self._map_points_source = None
+        self._map_build_queue = []
+        self._map_build_index = 0
+        self._atualizar_resumo_mapa()
 
     def _cor_arquivo_marcador(self, nota):
         return os.path.join(os.path.dirname(__file__), f"marcador_nota_{int(nota)}.png")
@@ -1068,11 +1096,17 @@ class AccelerometerScreen(BoxLayout):
                     except Exception:
                         pass
 
-            if self._map_view is not None:
-                try:
-                    self._criar_marcador(lat, lon, nota, ponto=ponto)
-                except Exception as exc:
-                    self.ids.lbl_registro.text = f"Ponto salvo; falha ao desenhar no mapa: {exc}"
+            if self._map_view is not None and self._map_points_source is self.pontos_mapa:
+                # Se a carga inicial estiver em andamento, enfileira o novo ponto.
+                # Caso contrário, adiciona apenas o marcador recém-chegado.
+                if self._map_build_event is not None:
+                    self._map_build_queue.append(ponto)
+                else:
+                    try:
+                        self._criar_marcador(lat, lon, nota, ponto=ponto)
+                    except Exception as exc:
+                        self.ids.lbl_registro.text = f"Ponto salvo; falha ao desenhar no mapa: {exc}"
+                self._atualizar_resumo_mapa()
         except Exception as exc:
             self.last_gps_error = f"Erro ao corrigir ponto do mapa: {exc}"
 
@@ -1184,7 +1218,89 @@ class AccelerometerScreen(BoxLayout):
                 pass
             self.last_gps_error = f"Não foi possível acrescentar ajustes ao CSV: {exc}"
 
-    def abrir_mapa(self):
+    def _atualizar_resumo_mapa(self):
+        pontos = self._map_points_source or []
+        estimados = sum(
+            1 for ponto in pontos
+            if ponto.get("metodo_ajuste") == "interpolacao_entre_fixes_confiaveis"
+        )
+        if self._map_summary_label is not None:
+            self._map_summary_label.text = f"Pontos: {len(pontos)} | Estimados: {estimados}"
+
+    def _cancelar_lote_marcadores(self):
+        if self._map_build_event is not None:
+            try:
+                self._map_build_event.cancel()
+            except Exception:
+                pass
+            self._map_build_event = None
+
+    def _iniciar_lote_marcadores(self):
+        if self._map_view is None or self._map_popup is None:
+            return
+        if self._map_build_index >= len(self._map_build_queue):
+            return
+        if self._map_build_event is None:
+            self._map_build_event = Clock.schedule_interval(
+                self._construir_lote_marcadores, self.INTERVALO_LOTE_MAPA_S
+            )
+
+    def _construir_lote_marcadores(self, _dt):
+        """Adiciona poucos marcadores por quadro para evitar pico de renderização."""
+        if self._map_view is None:
+            self._cancelar_lote_marcadores()
+            return False
+        fim = min(
+            self._map_build_index + self.LOTE_MARCADORES_MAPA,
+            len(self._map_build_queue),
+        )
+        erros = 0
+        while self._map_build_index < fim:
+            ponto = self._map_build_queue[self._map_build_index]
+            self._map_build_index += 1
+            try:
+                self._criar_marcador(
+                    ponto["lat"], ponto["lon"], ponto["nota"], ponto=ponto
+                )
+            except Exception:
+                erros += 1
+        if erros:
+            try:
+                self.ids.lbl_registro.text = (
+                    f"Mapa: {erros} marcador(es) não puderam ser desenhados neste lote."
+                )
+            except Exception:
+                pass
+        if self._map_build_index >= len(self._map_build_queue):
+            self._map_build_event = None
+            return False
+        return True
+
+    def _trocar_conjunto_mapa(self, pontos, chave, titulo):
+        self._cancelar_lote_marcadores()
+        if self._map_view is not None:
+            for marker in list(self._map_markers):
+                try:
+                    self._map_view.remove_marker(marker)
+                except Exception:
+                    pass
+        self._map_markers = []
+        self._map_dataset_key = chave
+        self._map_points_source = pontos
+        self._map_build_queue = list(pontos)
+        self._map_build_index = 0
+        self._map_current_title = titulo
+        if self._map_popup is not None:
+            self._map_popup.title = titulo
+        if self._map_view is not None and pontos:
+            try:
+                centro = pontos[len(pontos) // 2]
+                self._map_view.center_on(float(centro["lat"]), float(centro["lon"]))
+            except Exception:
+                pass
+        self._atualizar_resumo_mapa()
+
+    def abrir_mapa(self, pontos=None, titulo=None, chave=None):
         if not MAPVIEW_OK:
             mensagem = (
                 "A biblioteca de mapa não foi carregada. Recompile o APK com as "
@@ -1198,28 +1314,36 @@ class AccelerometerScreen(BoxLayout):
             ).open()
             return
 
-        if self._map_popup is not None:
-            try:
-                self._map_popup.open()
-                return
-            except Exception:
-                self._map_popup = None
+        if pontos is None:
+            pontos = self.pontos_mapa
+        if titulo is None:
+            titulo = "Mapa da coleta atual"
+        if chave is None:
+            chave = "coleta_atual"
+
+        # Mapa já criado: reaproveita MapView e os próprios objetos MapMarker.
+        if self._map_popup is not None and self._map_view is not None:
+            if chave != self._map_dataset_key or pontos is not self._map_points_source:
+                self._trocar_conjunto_mapa(pontos, chave, titulo)
+            self._map_popup.open()
+            self._iniciar_lote_marcadores()
+            return
 
         centro_lat = self.gps_lat if self.gps_lat is not None else 0.0
         centro_lon = self.gps_lon if self.gps_lon is not None else 0.0
+        if pontos:
+            centro_lat = pontos[len(pontos) // 2].get("lat", centro_lat)
+            centro_lon = pontos[len(pontos) // 2].get("lon", centro_lon)
 
         layout = BoxLayout(orientation="vertical", spacing=dp(4), padding=dp(6))
         topo = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
-        pontos_estimados = sum(
-            1 for ponto in self.pontos_mapa
-            if ponto.get("metodo_ajuste") == "interpolacao_entre_fixes_confiaveis"
+        self._map_summary_label = Label(
+            text=f"Pontos: {len(pontos)}", halign="left", valign="middle"
         )
-        resumo = Label(
-            text=f"Pontos: {len(self.pontos_mapa)} | Estimados: {pontos_estimados}",
-            halign="left", valign="middle"
+        self._map_summary_label.bind(
+            size=lambda w, size: setattr(w, "text_size", size)
         )
-        resumo.bind(size=lambda w, s: setattr(w, "text_size", s))
-        topo.add_widget(resumo)
+        topo.add_widget(self._map_summary_label)
         centralizar = Button(text="CENTRAR GPS", size_hint_x=None, width=dp(112))
         topo.add_widget(centralizar)
         layout.add_widget(topo)
@@ -1253,39 +1377,267 @@ class AccelerometerScreen(BoxLayout):
             halign="center",
             valign="middle",
         )
-        legenda.bind(size=lambda w, s: setattr(w, "text_size", s))
+        legenda.bind(size=lambda w, size: setattr(w, "text_size", size))
         layout.add_widget(legenda)
 
         popup = Popup(
-            title="Mapa de irregularidade do pavimento",
+            title=titulo,
             content=layout,
             size_hint=(0.98, 0.98),
             auto_dismiss=True,
         )
         self._map_popup = popup
+        self._map_dataset_key = chave
+        self._map_points_source = pontos
+        self._map_build_queue = list(pontos)
+        self._map_build_index = 0
         centralizar.bind(
             on_release=lambda *_: mapa.center_on(self.gps_lat, self.gps_lon)
             if self.gps_lat is not None and self.gps_lon is not None else None
         )
 
-        # Reconstroi os pontos da coleta atual. Não existe linha ligando marcadores.
-        for ponto in self.pontos_mapa:
-            try:
-                self._criar_marcador(ponto["lat"], ponto["lon"], ponto["nota"], ponto=ponto)
-            except Exception:
-                pass
-
         def ao_fechar(*_):
-            try:
-                mapa.unload()
-            except Exception:
-                pass
-            self._map_view = None
-            self._map_markers = []
-            self._map_popup = None
+            # Não descarrega o mapa nem destrói marcadores. A próxima abertura
+            # reutiliza os widgets; se a carga ainda não terminou, ela é pausada.
+            self._cancelar_lote_marcadores()
 
         popup.bind(on_dismiss=ao_fechar)
         popup.open()
+        self._atualizar_resumo_mapa()
+        self._iniciar_lote_marcadores()
+
+    # ---------- IMPORTAÇÃO DE CSV PARA MAPA ----------
+    @staticmethod
+    def _numero_csv(valor, padrao=None):
+        try:
+            if valor is None or str(valor).strip() == "":
+                return padrao
+            numero = float(str(valor).strip().replace(",", "."))
+            return numero if math.isfinite(numero) else padrao
+        except (TypeError, ValueError):
+            return padrao
+
+    def _pontos_a_partir_do_csv(self, arquivo_texto):
+        leitor = csv.DictReader(arquivo_texto)
+        if not leitor.fieldnames:
+            raise ValueError("O arquivo está vazio ou não possui cabeçalho CSV.")
+        colunas = set(leitor.fieldnames)
+        if not ({"nota_irregularidade", "nota"} & colunas):
+            raise ValueError("Não encontrei a coluna nota_irregularidade no CSV.")
+        if not ({"gps_latitude_mapa", "gps_latitude"} & colunas) or not (
+            {"gps_longitude_mapa", "gps_longitude"} & colunas
+        ):
+            raise ValueError("Não encontrei as colunas de latitude e longitude GPS.")
+
+        pontos = deque(maxlen=self.MAX_PONTOS_MAPA)
+        ultima_coord = None
+        for linha in leitor:
+            nota = self._numero_csv(
+                linha.get("nota_irregularidade", linha.get("nota")), None
+            )
+            lat_mapa = self._numero_csv(linha.get("gps_latitude_mapa"), None)
+            lon_mapa = self._numero_csv(linha.get("gps_longitude_mapa"), None)
+            lat_original = self._numero_csv(linha.get("gps_latitude"), None)
+            lon_original = self._numero_csv(linha.get("gps_longitude"), None)
+            if lat_mapa is not None and lon_mapa is not None:
+                lat, lon = lat_mapa, lon_mapa
+            else:
+                lat, lon = lat_original, lon_original
+            if nota is None or int(nota) <= 0 or lat is None or lon is None:
+                continue
+            nota = int(nota)
+            if nota not in self.CORES_NOTAS or not (
+                -90 <= lat <= 90 and -180 <= lon <= 180
+            ):
+                continue
+            if ultima_coord is not None and self._distancia_m(
+                ultima_coord[0], ultima_coord[1], lat, lon
+            ) < self.DISTANCIA_MINIMA_PONTO_M:
+                continue
+            ponto = {
+                "lat": lat,
+                "lon": lon,
+                "lat_original": lat_original if lat_original is not None else lat,
+                "lon_original": lon_original if lon_original is not None else lon,
+                "nota": nota,
+                "energia": self._numero_csv(linha.get("energia_janela_5_amostras"), None),
+                "velocidade_m_s": self._numero_csv(linha.get("gps_velocidade_m_s"), None),
+                "fonte_velocidade": linha.get("gps_fonte_velocidade") or "desconhecida",
+                "precisao": self._numero_csv(linha.get("gps_precisao_m"), None),
+                "provedor": linha.get("gps_provedor") or "desconhecido",
+                "timestamp": (
+                    self._numero_csv(linha.get("gps_timestamp_fix_epoch_s"), None)
+                    or self._numero_csv(linha.get("timestamp_epoch_s"), time.time())
+                ),
+                "metodo_ajuste": linha.get("gps_metodo_ajuste_mapa") or "csv_importado",
+                "confianca_ajuste": linha.get("gps_confianca_ajuste_mapa") or "nao_informada",
+            }
+            pontos.append(ponto)
+            ultima_coord = (lat, lon)
+        if not pontos:
+            raise ValueError(
+                "Não encontrei pontos classificados com coordenadas válidas neste CSV. "
+                "Confira se o arquivo foi exportado pelo aplicativo e contém dados GPS."
+            )
+        return list(pontos)
+
+    @mainthread
+    def _atualizar_status_importacao_csv(self, mensagem):
+        """Atualiza a interface somente na thread principal do Kivy."""
+        try:
+            self.ids.lbl_registro.text = mensagem
+        except Exception:
+            pass
+
+    @mainthread
+    def _mostrar_erro_importacao_csv(self, mensagem):
+        """Cria o aviso gráfico de erro na thread principal do Kivy."""
+        try:
+            self.ids.lbl_registro.text = f"Erro ao importar CSV: {mensagem}"
+            Popup(
+                title="Não foi possível gerar o mapa",
+                content=Label(text=str(mensagem), halign="center", valign="middle"),
+                size_hint=(0.9, 0.42),
+            ).open()
+        except Exception:
+            # Evita que uma falha no próprio aviso provoque outro crash.
+            pass
+
+    @mainthread
+    def _abrir_mapa_csv_texto(self, texto, identificador):
+        """Processa e abre o mapa no loop principal do Kivy.
+
+        O callback Android on_activity_result pode ser chamado fora da thread
+        gráfica. O decorador @mainthread garante que parsing seguido da criação
+        de Popup, Label, MapView e MapMarker ocorra no loop principal.
+        """
+        try:
+            texto = texto.lstrip("\ufeff")
+            pontos = self._pontos_a_partir_do_csv(io.StringIO(texto))
+            self._pontos_csv_importado = pontos
+            nome = os.path.basename(str(identificador)) or "CSV importado"
+            self.ids.lbl_registro.text = (
+                f"CSV carregado para o mapa: {len(pontos)} marcadores exibíveis."
+            )
+            self.abrir_mapa(
+                pontos=pontos,
+                titulo=f"Mapa do CSV: {nome}",
+                chave=f"csv:{identificador}",
+            )
+        except Exception as exc:
+            self._mostrar_erro_importacao_csv(str(exc))
+
+    def selecionar_csv_para_mapa(self):
+        if self.gravando:
+            self.ids.lbl_registro.text = "Finalize a coleta antes de importar um CSV."
+            return
+        if platform == "android":
+            try:
+                from android import activity
+                from jnius import autoclass
+                Intent = autoclass("android.content.Intent")
+                PythonActivity = autoclass("org.kivy.android.PythonActivity")
+
+                intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                intent.addCategory(Intent.CATEGORY_OPENABLE)
+                intent.setType("text/*")
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+
+                # O módulo android.activity gerencia o evento on_activity_result,
+                # mas não possui startActivityForResult. A abertura do seletor
+                # deve ser solicitada à Activity Java do Kivy.
+                self._csv_picker_activity = activity
+                activity.bind(on_activity_result=self._resultado_selecao_csv)
+                try:
+                    PythonActivity.mActivity.startActivityForResult(
+                        intent, self.CODIGO_SELECAO_CSV
+                    )
+                except Exception:
+                    activity.unbind(
+                        on_activity_result=self._resultado_selecao_csv
+                    )
+                    self._csv_picker_activity = None
+                    raise
+                self.ids.lbl_registro.text = "Selecione um arquivo CSV salvo no dispositivo."
+            except Exception as exc:
+                self.ids.lbl_registro.text = f"Não foi possível abrir os arquivos: {exc}"
+            return
+
+        conteudo = BoxLayout(orientation="vertical", spacing=dp(8), padding=dp(8))
+        seletor = FileChooserListView(
+            path=os.path.expanduser("~/Downloads"),
+            filters=["*.csv"],
+            multiselect=False,
+        )
+        conteudo.add_widget(seletor)
+        botoes = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        cancelar = Button(text="CANCELAR")
+        abrir = Button(text="ABRIR CSV")
+        botoes.add_widget(cancelar)
+        botoes.add_widget(abrir)
+        conteudo.add_widget(botoes)
+        popup = Popup(title="Selecionar CSV salvo", content=conteudo, size_hint=(0.94, 0.90))
+        cancelar.bind(on_release=lambda *_: popup.dismiss())
+        def abrir_selecionado(*_):
+            if not seletor.selection:
+                return
+            caminho = seletor.selection[0]
+            popup.dismiss()
+            try:
+                with open(caminho, "r", newline="", encoding="utf-8-sig") as arquivo:
+                    texto = arquivo.read()
+                self._abrir_mapa_csv_texto(texto, caminho)
+            except Exception as exc:
+                self.ids.lbl_registro.text = f"Erro ao ler CSV: {exc}"
+        abrir.bind(on_release=abrir_selecionado)
+        self._csv_picker_popup = popup
+        popup.open()
+
+    def _resultado_selecao_csv(self, request_code, result_code, intent):
+        if int(request_code) != self.CODIGO_SELECAO_CSV:
+            return
+        try:
+            if self._csv_picker_activity is not None:
+                self._csv_picker_activity.unbind(on_activity_result=self._resultado_selecao_csv)
+        except Exception:
+            pass
+        self._csv_picker_activity = None
+        if int(result_code) != -1 or intent is None:
+            self._atualizar_status_importacao_csv("Importação de CSV cancelada.")
+            return
+        stream = None
+        reader = None
+        try:
+            uri = intent.getData()
+            if uri is None:
+                raise ValueError("O seletor não retornou um arquivo.")
+            from jnius import autoclass
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            InputStreamReader = autoclass("java.io.InputStreamReader")
+            BufferedReader = autoclass("java.io.BufferedReader")
+            resolver = PythonActivity.mActivity.getContentResolver()
+            stream = resolver.openInputStream(uri)
+            reader = BufferedReader(InputStreamReader(stream, "UTF-8"))
+            linhas = []
+            while True:
+                linha = reader.readLine()
+                if linha is None:
+                    break
+                linhas.append(str(linha))
+            nome = str(uri.getLastPathSegment() or "arquivo.csv")
+            self._abrir_mapa_csv_texto("\n".join(linhas), nome)
+        except Exception as exc:
+            # Este callback pode não estar na thread gráfica; não tocar em
+            # widgets diretamente. O método decorado agenda a atualização.
+            self._mostrar_erro_importacao_csv(str(exc))
+        finally:
+            try:
+                if reader is not None:
+                    reader.close()
+                elif stream is not None:
+                    stream.close()
+            except Exception:
+                pass
 
     def get_acceleration(self, dt):
         """Lê o acelerômetro, processa a energia e registra a amostra quando gravando."""
@@ -1440,7 +1792,7 @@ class AccelerometerScreen(BoxLayout):
                 "magnitude_bruta_m_s2",
                 "media_movel_magnitude_m_s2",
                 "magnitude_corrigida_m_s2",
-                "energia_janela_20_amostras",
+                "energia_janela_5_amostras",
                 "nota_irregularidade",
                 "cor_classificacao",
                 "gps_latitude",
@@ -1577,12 +1929,18 @@ class AccelerometerScreen(BoxLayout):
             self.iniciar_gravacao(modo="completa")
 
     def disable_sensor(self):
+        self._cancelar_lote_marcadores()
         try:
             if self._map_view is not None:
                 self._map_view.unload()
                 self._map_view = None
                 self._map_markers = []
                 self._map_popup = None
+                self._map_points_source = None
+                self._map_build_queue = []
+                self._map_build_index = 0
+                self._map_dataset_key = None
+                self._map_summary_label = None
         except Exception:
             pass
         try:

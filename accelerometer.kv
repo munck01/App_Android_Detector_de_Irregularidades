@@ -18,12 +18,12 @@
         height: dp(54)
         spacing: dp(2)
         Label:
-            text: "QUALIDADE DO PAVIMENTO"
+            text: "DETECÇÃO DE IRREGULARIDADES"
             font_size: '20sp'
             bold: True
             color: 0.42, 0.78, 1, 1
         Label:
-            text: "Acelerômetro + GPS  |  processamento em tempo real"
+            text: "Acelerômetro + GPS  |  eventos de resposta dinâmica"
             font_size: '11sp'
             color: 0.62, 0.70, 0.80, 1
 
@@ -165,16 +165,26 @@
             background_color: 0.66, 0.22, 0.22, 1
             on_release: root.confirmar_descarte_coleta()
 
-    Button:
-        id: btn_mapa
-        text: "VER MAPA"
-        font_size: '13sp'
-        bold: True
+    BoxLayout:
         size_hint_y: None
         height: dp(43)
-        background_normal: ''
-        background_color: 0.39, 0.27, 0.57, 1
-        on_release: root.abrir_mapa()
+        spacing: dp(8)
+        Button:
+            id: btn_mapa
+            text: "VER MAPA"
+            font_size: '12sp'
+            bold: True
+            background_normal: ''
+            background_color: 0.39, 0.27, 0.57, 1
+            on_release: root.abrir_mapa()
+        Button:
+            id: btn_mapa_csv
+            text: "MAPA DE CSV SALVO"
+            font_size: '12sp'
+            bold: True
+            background_normal: ''
+            background_color: 0.20, 0.43, 0.52, 1
+            on_release: root.selecionar_csv_para_mapa()
 
     ScrollView:
         size_hint_y: 0.10

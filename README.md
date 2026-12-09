@@ -1,81 +1,115 @@
-# Teste Acelerometro — v2.6.6 Detalhes dos pontos no mapa
+# Teste Acelerometro — v2.6.10 Processamento experimental 10/5
 
-## Alterações da versão 2.6.6
-- Os marcadores do mapa agora podem ser tocados para abrir uma janela com os detalhes do ponto.
-- A janela exibe nota, energia, data e horário local, velocidade em km/h, fonte da velocidade, precisão GPS, confiança do ajuste, provedor e coordenada exibida no mapa.
-- A velocidade e sua fonte são associadas à fixação GPS correspondente e preservadas quando a correção local da trajetória interpola a coordenada.
-- A mudança é exclusivamente informativa: não altera aquisição do acelerômetro, frequência de amostragem, filtragem, cálculo da energia, classificação, correção GPS nem gravação das demais colunas do CSV.
+## Alterações da versão 2.6.10
+- Corrigido o fluxo de importação Android para que parsing associado à abertura do mapa, criação de widgets e atualização da interface sejam executados na thread principal do Kivy (`@mainthread`).
+- O callback `on_activity_result` não atualiza mais diretamente widgets nem cria elementos gráficos.
+- Mantidas a seleção de CSV, a renderização gradual/reutilização de marcadores e o processamento experimental 10/5.
 
+# Teste Acelerometro — v2.6.9 Processamento experimental 10/5
 
-## Alterações da versão 2.6.5
+## Alterações da versão 2.6.9
+
+- Corrigida a abertura do seletor de CSV no Android: `startActivityForResult` agora é chamado na `PythonActivity.mActivity`, enquanto `android.activity` permanece responsável por receber `on_activity_result`.
+- Adicionada a flag de permissão de leitura da URI selecionada.
+- Mantidas a renderização gradual/reutilização de marcadores e a importação de CSV da versão 2.6.8.
+
+## Histórico da versão 2.6.8
+- Abertura do mapa antes da criação dos marcadores, com construção gradual em lotes de 25 por ciclo.
+- Reaproveitamento do mesmo MapView e dos marcadores já criados ao fechar e reabrir o mapa; se a construção for interrompida, continua do ponto em que parou.
+- Troca do conjunto exibido remove os marcadores anteriores sem alterar o CSV da coleta.
+- Nova função **MAPA DE CSV SALVO**, com seletor de documentos no Android e seletor de arquivos no desktop.
+- Importação dos pontos classificados a partir das colunas de coordenadas do mapa, com alternativa para as coordenadas GPS originais.
+- Importação mantém o limite visual de 1.500 marcadores e respeita o espaçamento mínimo de 2 m; o CSV original não é modificado.
+- Os parâmetros de processamento permanecem inalterados: média móvel 10 e energia 5, sem normalização.
+
+## Histórico da versão 2.6.7
+- Atualização experimental do processamento em tempo real para média móvel de 10 amostras e janela de energia de 5 amostras.
+- Energia calculada sem normalização: soma dos quadrados das 5 amostras corrigidas.
+- Novos limites experimentais de intensidade: 5, 10, 15, 20 e 25.
+- A primeira classificação válida aparece na 14ª amostra, após completar as duas janelas.
+- Velocidade planejada padrão alterada para 40 km/h no formulário de metadados. Essa velocidade é apenas uma referência de coleta; o aplicativo não impõe nem bloqueia a velocidade.
+- Título da tela principal ajustado para enfatizar a detecção de irregularidades, e não a classificação global da qualidade da via.
+- Mantidas as funcionalidades de GPS, correção local de trajetória, mapa, detalhes dos pontos, coleta e exportação CSV da versão 2.6.6.
+
+## Objetivo da classificação
+O aplicativo procura detectar e localizar eventos de resposta dinâmica que possam estar associados a irregularidades do pavimento. As notas 0 a 5 representam **intensidade do evento detectado**, não uma classificação direta da rua como boa, média ou ruim. A avaliação global de um trecho é uma análise posterior, que pode considerar a frequência, intensidade e distribuição espacial dos eventos.
+
+## O que o aplicativo faz
+- Lê o acelerômetro nominalmente a 20 amostras por segundo.
+- Calcula a magnitude: `sqrt(x² + y² + z²)`.
+- Calcula a média móvel da magnitude em uma janela de 10 amostras.
+- Subtrai a média móvel da magnitude para obter o sinal corrigido.
+- Calcula a energia como a soma dos quadrados de 5 amostras consecutivas do sinal corrigido.
+- Não divide a energia pela quantidade de amostras e não calcula raiz quadrada: não utiliza normalização, RMS nem aprendizado de máquina.
+- Classifica a energia em notas de intensidade de 0 a 5 no próprio smartphone.
+- Associa as classificações às posições GPS e mostra marcadores coloridos em um mapa no aplicativo.
+- Registra dados brutos, valores intermediários, energia, nota, cor, dados GPS originais e coordenadas usadas no mapa em um CSV por coleta.
+
+## Processamento e classificação
+
+As duas janelas são móveis e são atualizadas a cada amostra válida do acelerômetro.
+
+A média móvel é:
+
+`M_t = média das últimas 10 magnitudes brutas`
+
+O sinal corrigido é:
+
+`C_t = magnitude_bruta_t - M_t`
+
+A energia é:
+
+`E_t = soma(C²) das últimas 5 amostras corrigidas`
+
+A energia **não é normalizada**. Os limites abaixo são experimentais e devem continuar sendo validados em campo, especialmente quanto à detecção de eventos reais e à geração de marcações em condições normais de deslocamento.
+
+| Nota | Energia | Cor no mapa |
+|---:|---:|---|
+| 0 | 0 ≤ E ≤ 5 | Sem marcador |
+| 1 | 5 < E ≤ 10 | Amarelo-claro |
+| 2 | 10 < E ≤ 15 | Amarelo-escuro |
+| 3 | 15 < E ≤ 20 | Laranja |
+| 4 | 20 < E ≤ 25 | Vermelho |
+| 5 | E > 25 | Roxo |
+
+A nota 0 participa da trajetória como uma possível âncora, mas não recebe marcador. Como a média móvel precisa acumular 10 amostras e a janela de energia precisa acumular outras 5 amostras corrigidas, as primeiras 13 amostras ficam sem energia/nota; o primeiro resultado válido é calculado na 14ª amostra (aproximadamente 0,65–0,70 s a 20 Hz).
+
+Não há linha conectando os marcadores. Para evitar sobreposição visual, o aplicativo mantém a distância mínima de 2 m entre marcadores exibidos. Para controlar o consumo de memória, a lista visual mantém no máximo 1.500 marcadores recentes por coleta; o CSV continua registrando todas as amostras.
+
+## Velocidade de referência para coletas
+O formulário inicia com velocidade planejada de 40 km/h. Essa velocidade é uma referência experimental para facilitar a comparação entre passagens, não uma exigência do aplicativo. Realize coletas nessa faixa somente quando o limite da via, o trânsito e as condições de segurança permitirem. Em trechos nos quais 40 km/h não seja adequado, registre a velocidade planejada/real e analise essas passagens separadamente.
+
+## GPS e mapa
 - A localização recebida do Android é armazenada separadamente por provedor (`gps` e `network`).
 - A seleção da posição atual considera precisão e idade, em vez de aceitar automaticamente a posição com timestamp mais recente. Uma posição GPS recente com precisão de até 10 m tem prioridade.
 - O provedor usado passa a ser registrado no CSV (`gps_provedor`).
 - Posições com precisão acima de 10 m não são descartadas do mapa: ficam pendentes para tentar interpolação entre duas posições confiáveis próximas no tempo.
 - Quando as duas âncoras são compatíveis (intervalo de até 6 s e distância de até 100 m), a posição do ponto impreciso é estimada pela trajetória entre elas.
 - Se não houver âncoras compatíveis, a posição original é mantida e marcada como baixa confiança. Ao finalizar a coleta, todas as posições pendentes são liberadas; nenhuma é apagada por baixa precisão.
-- O CSV passa a incluir as coordenadas usadas no mapa, o método de ajuste e a confiança. As coordenadas GPS originais continuam preservadas nas colunas originais.
+- A correção da trajetória é local e funciona sem conexão. O mapa visual usa tiles do OpenStreetMap e precisa de internet para carregar o fundo cartográfico.
 
-## Limitação importante desta primeira etapa
-Esta versão faz **correção local da trajetória por interpolação temporal**, sem internet e sem descartar pontos. Ela reduz saltos isolados de baixa precisão quando existem posições confiáveis antes e depois.
-
-Ela ainda **não faz encaixe geométrico (map matching) sobre o eixo real das ruas**. Para isso é necessário incluir no aplicativo uma malha viária offline da região da coleta. O ZIP original não continha essa malha. Portanto, esta versão é uma primeira etapa de correção e teste, não uma garantia de que todos os marcadores ficarão exatamente sobre o centro das ruas.
-
-O mapa visual continua usando tiles do OpenStreetMap e precisa de internet para carregar o fundo cartográfico. A correção da trajetória em si funciona sem conexão.
-
-## Parâmetros atuais do ajuste local
-- Âncora confiável: precisão informada de até 10 m.
-- Intervalo máximo entre âncoras: 6 segundos.
-- Distância máxima entre âncoras: 100 m.
-- Posições sem âncora resolvida após 10 segundos são mantidas na coordenada original com baixa confiança.
-
-Esses limites são parâmetros iniciais para validação em campo e podem ser ajustados após os testes.
-
-## O que o aplicativo faz
-- Lê o acelerômetro nominalmente a 20 amostras por segundo.
-- Calcula a magnitude: `sqrt(x² + y² + z²)`.
-- Calcula a média móvel da magnitude em uma janela de 20 amostras.
-- Subtrai a média móvel da magnitude para obter o sinal corrigido.
-- Calcula a energia como a soma dos quadrados de 20 amostras consecutivas do sinal corrigido.
-- Classifica a energia em notas de 0 a 5 no próprio smartphone.
-- Associa as classificações às posições GPS e mostra marcadores coloridos em um mapa no aplicativo.
-- Registra dados brutos, valores intermediários, energia, nota, cor, dados GPS originais e coordenadas usadas no mapa em um CSV por coleta.
-
-Não utiliza RMS nem aprendizado de máquina. A energia é a soma dos quadrados, sem divisão pela quantidade de amostras nem raiz quadrada.
-
-## Processamento e classificação
-
-As janelas são móveis e possuem 20 amostras. Como é necessário completar primeiro a janela da média móvel e depois a janela de energia, as primeiras 38 amostras ficam sem energia/nota; o primeiro resultado válido é calculado na 39ª amostra (aproximadamente 1,95 s a 20 Hz).
-
-| Nota | Energia | Cor no mapa |
-|---:|---:|---|
-| 0 | 0 ≤ E ≤ 20 | Sem marcador |
-| 1 | 20 < E ≤ 40 | Amarelo-claro |
-| 2 | 40 < E ≤ 60 | Amarelo-escuro |
-| 3 | 60 < E ≤ 80 | Laranja |
-| 4 | 80 < E ≤ 100 | Vermelho |
-| 5 | E > 100 | Roxo |
-
-A nota 0 participa da trajetória como uma possível âncora, mas não recebe marcador. Não há linha conectando os marcadores. Para evitar sobreposição visual, o aplicativo mantém a distância mínima de 2 m entre marcadores exibidos. Para controlar o consumo de memória, a lista visual mantém no máximo 1.500 marcadores recentes por coleta; o CSV continua registrando todas as amostras.
+Esta versão faz correção local da trajetória por interpolação temporal, não encaixe geométrico (map matching) sobre o eixo real das ruas. Portanto, não garante que todos os marcadores fiquem exatamente sobre o centro das ruas.
 
 ## Uso e validação
 1. Fixe o celular com segurança e mantenha a mesma posição durante as passagens.
 2. Aguarde o GPS localizar o aparelho.
-3. Toque em **INICIAR COLETA**.
-4. Toque em **VER MAPA** para acompanhar os pontos classificados; a tela pode ser aberta e fechada durante a coleta.
-5. Toque em **FINALIZAR COLETA** e depois em **SALVAR CSV** para exportar o arquivo para `Downloads/RegistroGPS/`.
-6. Compare no CSV `gps_latitude`/`gps_longitude` (originais) com `gps_latitude_mapa`/`gps_longitude_mapa` (posições usadas no mapa), observando `gps_metodo_ajuste_mapa` e `gps_confianca_ajuste_mapa`.
+3. Abra a configuração da coleta e informe o trecho, a passagem e a velocidade planejada.
+4. Toque em **INICIAR COLETA**.
+5. Toque em **VER MAPA** para acompanhar os pontos classificados; a tela pode ser aberta e fechada durante a coleta.
+6. Toque em **FINALIZAR COLETA** e depois em **SALVAR CSV** para exportar o arquivo para `Downloads/RegistroGPS/`.
+7. Compare no CSV `gps_latitude`/`gps_longitude` (originais) com `gps_latitude_mapa`/`gps_longitude_mapa` (posições usadas no mapa), observando `gps_metodo_ajuste_mapa` e `gps_confianca_ajuste_mapa`.
 
 ## Colunas principais do CSV
 - Amostra, timestamp, tempo desde o início, intervalo e frequência estimada.
 - Aceleração bruta X/Y/Z e magnitude bruta.
-- Média móvel da magnitude e magnitude corrigida.
-- Energia da janela de 20 amostras, nota e cor.
+- Média móvel da magnitude (10 amostras) e magnitude corrigida.
+- Energia da janela de 5 amostras (`energia_janela_5_amostras`), nota de intensidade e cor.
 - Latitude, longitude, altitude, velocidade, precisão, idade e provedor do GPS.
 - Timestamp da fixação, latitude/longitude utilizadas no mapa, método e confiança do ajuste.
 
 ## Compilação no Google Colab
 Faça upload do ZIP e execute:
+
 ```python
 !pip install buildozer cython==0.29.37
 !buildozer android clean
@@ -84,3 +118,6 @@ Faça upload do ZIP e execute:
 ```
 
 Configuração base: Python/HostPython 3.11.9, Kivy 2.3.1, Plyer, Pyjnius, Kivy Garden MapView, Requests, OpenSSL, Certifi, Android API 35, minAPI 24 e arquitetura arm64-v8a.
+
+## Visualização de CSV salvo
+Na tela principal, toque em **MAPA DE CSV SALVO** e escolha um CSV exportado pelo aplicativo. O mapa utiliza `gps_latitude_mapa` e `gps_longitude_mapa` quando disponíveis, recorrendo às coordenadas GPS originais quando necessário. Somente pontos com nota maior que zero e coordenadas válidas geram marcadores. A importação é apenas de leitura: não altera o arquivo selecionado nem substitui os dados brutos da coleta atual.
