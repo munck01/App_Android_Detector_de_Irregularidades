@@ -3,7 +3,7 @@
 <AccelerometerScreen>:
     orientation: 'vertical'
     padding: dp(14), dp(12)
-    spacing: dp(9)
+    spacing: dp(8)
 
     canvas.before:
         Color:
@@ -13,15 +13,15 @@
             size: self.size
 
     Label:
-        text: "MONITOR DE ACELERÔMETRO + GPS"
-        font_size: '21sp'
+        text: "CLASSIFICAÇÃO DO PAVIMENTO — TCC"
+        font_size: '19sp'
         bold: True
         size_hint_y: None
         height: dp(34)
         color: 0.35, 0.78, 1, 1
 
     Label:
-        text: "Teste dos dados recebidos pelo dispositivo"
+        text: "Acelerômetro + GPS | processamento em tempo real"
         font_size: '11sp'
         size_hint_y: None
         height: dp(18)
@@ -29,9 +29,9 @@
 
     BoxLayout:
         orientation: 'vertical'
-        padding: dp(12)
-        spacing: dp(6)
-        size_hint_y: 0.44
+        padding: dp(10)
+        spacing: dp(4)
+        size_hint_y: 0.40
         canvas.before:
             Color:
                 rgba: 0.08, 0.105, 0.15, 1
@@ -46,7 +46,7 @@
             font_size: '12sp'
             color: 0.65, 0.78, 0.88, 1
             size_hint_y: None
-            height: dp(22)
+            height: dp(20)
 
         Label:
             id: lbl_acel_status
@@ -54,12 +54,12 @@
             font_size: '11sp'
             color: 0.35, 0.95, 0.65, 1
             size_hint_y: None
-            height: dp(20)
+            height: dp(18)
 
         Label:
             id: lbl_dados
             text: "Eixo X: -- m/s²\nEixo Y: -- m/s²\nEixo Z: -- m/s²"
-            font_size: '16sp'
+            font_size: '14sp'
             halign: 'left'
             valign: 'middle'
             text_size: self.width, self.height
@@ -68,26 +68,35 @@
         Label:
             id: lbl_magnitude
             text: "Magnitude: -- m/s²"
-            font_size: '18sp'
+            font_size: '15sp'
             bold: True
             color: 0.45, 0.88, 0.52, 1
             size_hint_y: None
-            height: dp(28)
+            height: dp(24)
 
         Label:
-            id: lbl_rms
-            text: "RMS: aguardando 20 amostras"
-            font_size: '15sp'
+            id: lbl_energia
+            text: "Energia: aguardando coleta"
+            font_size: '14sp'
             bold: True
-            color: 1, 0.78, 0.30, 1
+            color: 1, 0.83, 0.35, 1
             size_hint_y: None
-            height: dp(25)
+            height: dp(23)
+
+        Label:
+            id: lbl_classificacao
+            text: "Nota: --"
+            font_size: '14sp'
+            bold: True
+            color: 1, 1, 1, 1
+            size_hint_y: None
+            height: dp(23)
 
     BoxLayout:
         orientation: 'vertical'
-        padding: dp(10)
-        spacing: dp(3)
-        size_hint_y: 0.34
+        padding: dp(9)
+        spacing: dp(2)
+        size_hint_y: 0.25
         canvas.before:
             Color:
                 rgba: 0.065, 0.085, 0.12, 1
@@ -102,7 +111,7 @@
             bold: True
             color: 0.35, 0.85, 1, 1
             size_hint_y: None
-            height: dp(22)
+            height: dp(20)
 
         Label:
             id: lbl_gps
@@ -115,8 +124,8 @@
 
         Label:
             id: lbl_gps_detalhes
-            text: "Fonte: --\nVelocidade: --\nLatitude: --\nLongitude: --\nAltitude: -- m\nVelocidade: --\nPrecisão: -- m\nTimestamp: --"
-            font_size: '10sp'
+            text: "Fonte: --\nLatitude: --\nLongitude: --\nVelocidade: --\nPrecisão: -- m"
+            font_size: '9sp'
             color: 0.68, 0.74, 0.82, 1
             halign: 'left'
             valign: 'top'
@@ -128,13 +137,32 @@
         font_size: '16sp'
         bold: True
         size_hint_y: None
-        height: dp(50)
+        height: dp(48)
         background_normal: ''
         background_color: 0.10, 0.45, 0.72, 1
         on_release: root.alternar_gravacao()
 
+    BoxLayout:
+        size_hint_y: None
+        height: dp(42)
+        spacing: dp(8)
+
+        Button:
+            text: "SALVAR CSV"
+            font_size: '12sp'
+            background_normal: ''
+            background_color: 0.18, 0.52, 0.38, 1
+            on_release: root.salvar_csvs_sob_demanda()
+
+        Button:
+            text: "VER MAPA"
+            font_size: '12sp'
+            background_normal: ''
+            background_color: 0.45, 0.28, 0.62, 1
+            on_release: root.abrir_mapa()
+
     ScrollView:
-        size_hint_y: 0.16
+        size_hint_y: 0.07
         do_scroll_x: False
         bar_width: dp(4)
         Label:
@@ -147,7 +175,7 @@
             halign: 'left'
             valign: 'top'
             padding: dp(4), dp(4)
-            height: max(dp(30), self.texture_size[1] + dp(8))
+            height: max(dp(28), self.texture_size[1] + dp(8))
 
     Label:
         id: lbl_caminho
@@ -157,4 +185,4 @@
         text_size: self.width, None
         halign: 'center'
         size_hint_y: None
-        height: dp(25)
+        height: dp(18)

@@ -1,5 +1,11 @@
 from kivy.app import App
 from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.label import Label
+from kivy.uix.popup import Popup
+from kivy.uix.button import Button
+from kivy.uix.spinner import Spinner
+from kivy.uix.textinput import TextInput
+from kivy.uix.gridlayout import GridLayout
 from kivy.clock import Clock
 from kivy.utils import platform
 from kivy.core.window import Window
@@ -8,7 +14,8 @@ import csv
 import os
 import time
 import traceback
-import statistics
+from collections import deque
+from kivy.metrics import dp
 
 try:
     from plyer import accelerometer
@@ -22,37 +29,89 @@ try:
 except Exception:
     PLYER_GPS_OK = False
 
+# O mapa é opcional no desktop, mas é incluído nas dependências do APK.
+# Se a biblioteca não carregar, a coleta continua funcionando normalmente.
+MAPVIEW_OK = False
+MAPVIEW_IMPORT_ERROR = ""
+try:
+    from kivy_garden.mapview import MapView, MapMarker, MapSource
+    MAPVIEW_OK = True
+except Exception as exc:
+    MAPVIEW_IMPORT_ERROR = str(exc)
+
 
 class AccelerometerScreen(BoxLayout):
+    JANELA_MEDIA = 20
+    JANELA_ENERGIA = 20
+    GPS_IDADE_MAX_MAPA_S = 5.0
+    DISTANCIA_MINIMA_PONTO_M = 2.0
+    MAX_PONTOS_MAPA = 1500
+
+    CORES_NOTAS = {
+        0: ("sem marcador", None),
+        1: ("amarelo-claro", "#FFFF66"),
+        2: ("amarelo-escuro", "#DDAA00"),
+        3: ("laranja", "#E67E22"),
+        4: ("vermelho", "#E74C3C"),
+        5: ("roxo", "#800080"),
+    }
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.sensor_ativo = False
         self.gps_ativo = False
         self.gravando = False
+        self.modo_coleta = "completa"
         self.arquivo = None
         self.writer = None
         self.caminho_temporario = None
         self.inicio_gravacao = 0.0
         self.total_amostras = 0
+        # Os dados brutos são gravados continuamente em arquivo privado do app,
+        # evitando manter milhares de linhas na memória RAM.
+        self.dados_brutos = []  # mantido por compatibilidade; não acumula amostras
+        self.nome_csv_atual = None
+        self.arquivo_coleta = None
+        self.writer_coleta = None
+        self.linhas_desde_flush = 0
+        self.ultimo_flush = 0.0
+        self.proxima_atualizacao_ui = 0.0
+        # Controle temporal da aquisição bruta.
+        self.ultimo_tempo_amostra = None
 
-        # Estatísticas em tempo real por trechos de 10 metros.
-        self.segmento_tamanho_m = 10.0
-        self.distancia_acumulada_m = 0.0
-        self.ultimo_tempo_distancia = None
-        self.segmento_atual_id = 0
-        self.segmento_atual = None
-        self.segmentos_finalizados = []
-        self.caminho_resumo_temporario = None
+        # Processamento em tempo real: média móvel de 20 amostras e energia
+        # da sequência corrigida em outra janela móvel de 20 amostras.
+        self.janela_magnitude = deque(maxlen=self.JANELA_MEDIA)
+        self.janela_corrigida = deque(maxlen=self.JANELA_ENERGIA)
+        self.ultima_media_movel = None
+        self.ultima_magnitude_corrigida = None
+        self.ultima_energia = None
+        self.ultima_nota = None
+        self.ultima_cor = ""
 
-        # Filtro passa-alta de 1 Hz aplicado à magnitude da aceleração.
-        # RMS móvel calculado sobre as últimas 20 amostras filtradas.
-        self.hp_cutoff_hz = 1.0
-        self.rms_window_size = 20
-        self.hp_prev_input = {"x": None, "y": None, "z": None}
-        self.hp_prev_output = {"x": 0.0, "y": 0.0, "z": 0.0}
-        self.hp_prev_time = None
-        self.rms_window = []
-        self.rms_magnitude = None
+        # O CSV guarda todas as amostras; a lista do mapa mantém apenas uma
+        # quantidade limitada de pontos para evitar crescimento excessivo de RAM.
+        self.pontos_mapa = []
+        self._map_popup = None
+        self._map_view = None
+        self._map_markers = []
+        self._ultimo_gps_processado_mapa = None
+        self._ultima_coord_mapa = None
+
+        # Metadados definidos pelo pesquisador antes de cada passagem.
+        self.metadados_coleta = {
+            "qualidade_estrada": "média",
+            "velocidade_planejada_kmh": "45",
+            "geometria_trecho": "plano e reto",
+            "numero_passagem": "1",
+            "id_trecho": "",
+            "id_veiculo": "",
+            "posicao_celular": "suporte fixo",
+            "orientacao_celular": "vertical",
+        }
+        self._metadata_inputs = {}
+        self._metadata_popup = None
+        self.metadados_sessao = dict(self.metadados_coleta)
 
         self.gps_lat = None
         self.gps_lon = None
@@ -76,6 +135,99 @@ class AccelerometerScreen(BoxLayout):
 
         Clock.schedule_once(lambda dt: self.iniciar_sensores(), 0.2)
         Clock.schedule_once(lambda dt: self.iniciar_gps(), 0.5)
+
+    def limpar_dados_memoria(self):
+        if self.gravando:
+            self.ids.lbl_registro.text = "Pare a coleta antes de limpar os dados."
+            return
+        self.dados_brutos = []
+        self.total_amostras = 0
+        self.caminho_temporario = None
+        self.ids.lbl_registro.text = "Referências da coleta atual limpas."
+        self.ids.lbl_caminho.text = ""
+
+    def salvar_csvs_sob_demanda(self):
+        """Exporta somente o CSV bruto da coleta atual."""
+        if self.gravando:
+            self.ids.lbl_registro.text = "Pare a coleta antes de salvar o CSV."
+            return
+        if not self.caminho_temporario or not os.path.isfile(self.caminho_temporario):
+            self.ids.lbl_registro.text = "Não há dados para salvar. Faça uma coleta primeiro."
+            return
+        try:
+            destino = self._salvar_arquivo_na_pasta_downloads(self.caminho_temporario)
+            if destino:
+                self.coleta_pendente_exportacao = False
+                self.ids.lbl_caminho.text = "1 CSV salvo em Downloads/RegistroGPS/"
+                self.ids.lbl_registro.text = "CSV bruto salvo com sucesso. Pode iniciar a próxima coleta."
+            else:
+                self.ids.lbl_caminho.text = "O CSV continua no armazenamento privado do app."
+                self.ids.lbl_registro.text = "Não foi possível copiar o CSV. Tente novamente."
+        except Exception as exc:
+            self.ids.lbl_registro.text = f"Erro ao salvar CSV: {exc}"
+
+    # ---------- METADADOS DA COLETA ----------
+    def abrir_configuracao_coleta(self):
+        """Abre um formulário compacto para identificar a passagem antes de gravar."""
+        if self.gravando:
+            self.ids.lbl_registro.text = "Pare a coleta antes de alterar os metadados da passagem."
+            return
+        layout = BoxLayout(orientation="vertical", spacing=8, padding=10)
+        layout.add_widget(Label(
+            text="Identifique a estrada e as condições desta passagem",
+            size_hint_y=None, height=38, halign="center", valign="middle"
+        ))
+        grid = GridLayout(cols=2, spacing=6, size_hint_y=None, row_default_height=42, row_force_default=True)
+        campos = [
+            ("Qualidade avaliada", "qualidade_estrada", ["boa", "média", "ruim"]),
+            ("Velocidade planejada", "velocidade_planejada_kmh", ["30", "45", "60", "variável/outro"]),
+            ("Tipo do trecho", "geometria_trecho", ["plano e reto", "subida", "descida", "curva", "misto"]),
+            ("Número da passagem", "numero_passagem", ["1", "2", "3", "4", "5", "outra"]),
+            ("Posição do celular", "posicao_celular", ["suporte fixo", "painel", "console", "assento", "outra"]),
+            ("Orientação do celular", "orientacao_celular", ["vertical", "horizontal", "inclinada", "outra"]),
+        ]
+        self._metadata_inputs = {}
+        for rotulo, chave, opcoes in campos:
+            grid.add_widget(Label(text=rotulo, halign="left", valign="middle"))
+            valor = self.metadados_coleta.get(chave, opcoes[0])
+            widget = Spinner(text=valor if valor in opcoes else opcoes[0], values=opcoes, size_hint_y=None, height=40)
+            self._metadata_inputs[chave] = widget
+            grid.add_widget(widget)
+        grid.row_default_height = 42
+        grid.height = len(campos) * 42
+        layout.add_widget(grid)
+        for rotulo, chave, dica in [
+            ("ID/nome do trecho (opcional)", "id_trecho", "Ex.: Rua A - trecho 1"),
+            ("ID do veículo (opcional)", "id_veiculo", "Ex.: carro 1"),
+        ]:
+            layout.add_widget(Label(text=rotulo, size_hint_y=None, height=20, halign="left"))
+            campo = TextInput(text=self.metadados_coleta.get(chave, ""), hint_text=dica, multiline=False, size_hint_y=None, height=38)
+            self._metadata_inputs[chave] = campo
+            layout.add_widget(campo)
+        botoes = BoxLayout(size_hint_y=None, height=44, spacing=8)
+        cancelar = Button(text="Cancelar")
+        salvar = Button(text="Salvar configuração")
+        botoes.add_widget(cancelar); botoes.add_widget(salvar)
+        layout.add_widget(botoes)
+        popup = Popup(title="Configuração da coleta", content=layout, size_hint=(0.94, 0.92), auto_dismiss=False)
+        cancelar.bind(on_release=lambda *_: popup.dismiss())
+        salvar.bind(on_release=lambda *_: self.salvar_configuracao_coleta(popup))
+        self._metadata_popup = popup
+        popup.open()
+
+    def salvar_configuracao_coleta(self, popup=None):
+        for chave, widget in self._metadata_inputs.items():
+            self.metadados_coleta[chave] = widget.text.strip()
+        if popup:
+            popup.dismiss()
+        try:
+            self.ids.lbl_metadados.text = (
+                f"Trecho: {self.metadados_coleta['id_trecho'] or 'não informado'} | "
+                f"Qualidade: {self.metadados_coleta['qualidade_estrada']} | "
+                f"Velocidade planejada: {self.metadados_coleta['velocidade_planejada_kmh']} km/h"
+            )
+        except Exception:
+            pass
 
     # ---------- ACELERÔMETRO ----------
     def iniciar_sensores(self):
@@ -378,6 +530,7 @@ class AccelerometerScreen(BoxLayout):
                 self._last_android_location_ms = location_ms
 
             Clock.schedule_once(lambda dt: self._atualizar_status_gps(), 0)
+            # Android LocationManager (caminho usado no Android).
         except Exception as e:
             self.last_gps_error = str(e)
 
@@ -485,93 +638,275 @@ class AccelerometerScreen(BoxLayout):
         except Exception:
             return str(value)
 
-    # ---------- SEGMENTAÇÃO POR DISTÂNCIA ----------
-    def _novo_segmento(self, segmento_id):
-        inicio = segmento_id * self.segmento_tamanho_m
-        return {
-            "segmento_id": segmento_id,
-            "distancia_inicio_m": inicio,
-            "distancia_fim_m": inicio + self.segmento_tamanho_m,
-            "rms_valores": [],
-            "velocidades": [],
-            "latitudes": [],
-            "longitudes": [],
-            "amostras": 0,
-        }
+    # ---------- PROCESSAMENTO EM TEMPO REAL ----------
+    def _reiniciar_processamento(self):
+        self.janela_magnitude.clear()
+        self.janela_corrigida.clear()
+        self.ultima_media_movel = None
+        self.ultima_magnitude_corrigida = None
+        self.ultima_energia = None
+        self.ultima_nota = None
+        self.ultima_cor = ""
+        try:
+            self.ids.lbl_energia.text = "Energia: aguardando janela inicial"
+            self.ids.lbl_classificacao.text = "Nota: --"
+        except Exception:
+            pass
 
-    def _fechar_segmento_atual(self):
-        seg = self.segmento_atual
-        if not seg or seg["amostras"] == 0:
-            self.segmento_atual = None
+    @classmethod
+    def classificar_energia(cls, energia):
+        if energia is None or not math.isfinite(energia):
+            return None
+        if energia <= 20.0:
+            return 0
+        if energia <= 40.0:
+            return 1
+        if energia <= 60.0:
+            return 2
+        if energia <= 80.0:
+            return 3
+        if energia <= 100.0:
+            return 4
+        return 5
+
+    def processar_magnitude(self, magnitude):
+        """Retorna média, sinal corrigido, energia e nota da amostra atual."""
+        self.janela_magnitude.append(float(magnitude))
+
+        media = None
+        corrigida = None
+        energia = None
+        nota = None
+        cor = ""
+
+        if len(self.janela_magnitude) == self.JANELA_MEDIA:
+            media = sum(self.janela_magnitude) / self.JANELA_MEDIA
+            corrigida = float(magnitude) - media
+            self.janela_corrigida.append(corrigida)
+
+            if len(self.janela_corrigida) == self.JANELA_ENERGIA:
+                energia = sum(valor * valor for valor in self.janela_corrigida)
+                nota = self.classificar_energia(energia)
+                cor = self.CORES_NOTAS[nota][0]
+
+        self.ultima_media_movel = media
+        self.ultima_magnitude_corrigida = corrigida
+        self.ultima_energia = energia
+        self.ultima_nota = nota
+        self.ultima_cor = cor
+        return media, corrigida, energia, nota, cor
+
+    def _atualizar_interface_classificacao(self, energia, nota, cor):
+        if energia is None or nota is None:
+            self.ids.lbl_energia.text = (
+                f"Energia: aguardando janela ({len(self.janela_corrigida)}/"
+                f"{self.JANELA_ENERGIA})"
+            )
+            self.ids.lbl_classificacao.text = "Nota: aguardando processamento"
             return
-        vals = seg["rms_valores"]
-        if vals:
-            ordenados = sorted(vals)
-            p90 = ordenados[min(len(ordenados) - 1, math.ceil(0.90 * len(ordenados)) - 1)]
-            media = statistics.fmean(vals)
-            mediana = statistics.median(vals)
-            desvio = statistics.pstdev(vals) if len(vals) > 1 else 0.0
+
+        self.ids.lbl_energia.text = f"Energia: {energia:.2f}"
+        if nota == 0:
+            self.ids.lbl_classificacao.text = "Nota: 0 | Sem marcador no mapa"
         else:
-            media = mediana = desvio = p90 = None
-        velocidades = seg["velocidades"]
-        lats, lons = seg["latitudes"], seg["longitudes"]
-        self.segmentos_finalizados.append({
-            "segmento_id": seg["segmento_id"],
-            "distancia_inicio_m": seg["distancia_inicio_m"],
-            "distancia_fim_m": min(seg["distancia_fim_m"], self.distancia_acumulada_m),
-            "amostras": seg["amostras"],
-            "amostras_com_rms": len(vals),
-            "rms_medio_m_s2": media,
-            "rms_mediano_m_s2": mediana,
-            "rms_desvio_padrao_m_s2": desvio,
-            "rms_p90_m_s2": p90,
-            "velocidade_media_m_s": statistics.fmean(velocidades) if velocidades else None,
-            "latitude_media": statistics.fmean(lats) if lats else None,
-            "longitude_media": statistics.fmean(lons) if lons else None,
-        })
-        self.segmento_atual = None
+            self.ids.lbl_classificacao.text = f"Nota: {nota} | Cor: {cor}"
 
-    def _registrar_amostra_segmento(self, rms, agora):
-        # Usa a velocidade fornecida pelo GPS (m/s), integrando-a no tempo.
-        if self.ultimo_tempo_distancia is not None:
-            dt = agora - self.ultimo_tempo_distancia
-            gps_recente = self.gps_timestamp is not None and (time.time() - self.gps_timestamp) <= 2.5
-            if 0 < dt <= 1.0 and gps_recente and self.gps_speed is not None:
-                self.distancia_acumulada_m += max(0.0, self.gps_speed) * dt
-        self.ultimo_tempo_distancia = agora
-        novo_id = int(self.distancia_acumulada_m // self.segmento_tamanho_m)
-        if self.segmento_atual is None:
-            self.segmento_atual_id = novo_id
-            self.segmento_atual = self._novo_segmento(novo_id)
-        elif novo_id != self.segmento_atual_id:
-            self._fechar_segmento_atual()
-            self.segmento_atual_id = novo_id
-            self.segmento_atual = self._novo_segmento(novo_id)
-        seg = self.segmento_atual
-        seg["amostras"] += 1
-        if rms is not None:
-            seg["rms_valores"].append(float(rms))
-        if self.gps_speed is not None and self.gps_timestamp is not None and (time.time() - self.gps_timestamp) <= 2.5:
-            seg["velocidades"].append(float(self.gps_speed))
-        if self.gps_lat is not None:
-            seg["latitudes"].append(float(self.gps_lat))
-        if self.gps_lon is not None:
-            seg["longitudes"].append(float(self.gps_lon))
+    # ---------- MAPA ----------
+    def _limpar_pontos_mapa(self):
+        self.pontos_mapa = []
+        self._ultimo_gps_processado_mapa = None
+        self._ultima_coord_mapa = None
+        if self._map_view is not None:
+            for marker in list(self._map_markers):
+                try:
+                    self._map_view.remove_marker(marker)
+                except Exception:
+                    pass
+        self._map_markers = []
 
-    def _gerar_csv_resumo_segmentos(self):
-        nome_base = os.path.basename(self.caminho_temporario or "coleta.csv")
-        nome = nome_base.replace(".csv", "_resumo_segmentos.csv")
-        self.caminho_resumo_temporario = os.path.join(App.get_running_app().user_data_dir, nome)
-        with open(self.caminho_resumo_temporario, "w", newline="", encoding="utf-8") as f:
-            campos = ["segmento_id", "distancia_inicio_m", "distancia_fim_m", "amostras", "amostras_com_rms", "rms_medio_m_s2", "rms_mediano_m_s2", "rms_desvio_padrao_m_s2", "rms_p90_m_s2", "velocidade_media_m_s", "latitude_media", "longitude_media"]
-            writer = csv.DictWriter(f, fieldnames=campos)
-            writer.writeheader()
-            for seg in self.segmentos_finalizados:
-                writer.writerow({k: ("" if seg.get(k) is None else f"{seg[k]:.6f}" if isinstance(seg.get(k), float) else seg.get(k)) for k in campos})
-        return self.caminho_resumo_temporario
+    def _cor_arquivo_marcador(self, nota):
+        return os.path.join(os.path.dirname(__file__), f"marcador_nota_{int(nota)}.png")
 
-    # ---------- LEITURA / CSV ----------
+    def _criar_marcador(self, latitude, longitude, nota):
+        marker = MapMarker(
+            lat=float(latitude),
+            lon=float(longitude),
+            source=self._cor_arquivo_marcador(nota),
+            anchor_x=0.5,
+            anchor_y=0.5,
+            size=(dp(20), dp(20)),
+        )
+        self._map_view.add_marker(marker)
+        self._map_markers.append(marker)
+
+    def _registrar_ponto_classificado(self, nota):
+        """Associa uma classificação à posição GPS mais recente, sem duplicá-la."""
+        if nota is None or self.gps_lat is None or self.gps_lon is None:
+            return
+
+        try:
+            lat = float(self.gps_lat)
+            lon = float(self.gps_lon)
+        except (TypeError, ValueError):
+            return
+
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            return
+
+        gps_ts = self.gps_timestamp
+        if gps_ts is None:
+            return
+        try:
+            gps_age = max(0.0, time.time() - float(gps_ts))
+        except Exception:
+            return
+        if gps_age > self.GPS_IDADE_MAX_MAPA_S:
+            return
+
+        # O GPS pode atualizar a uma frequência menor que o acelerômetro.
+        # Uma posição só pode gerar um marcador uma vez.
+        gps_key = round(float(gps_ts), 3)
+        if gps_key == self._ultimo_gps_processado_mapa:
+            return
+        self._ultimo_gps_processado_mapa = gps_key
+
+        # Nota zero é registrada no CSV, mas deliberadamente não vira marcador.
+        if int(nota) == 0:
+            return
+
+        if self._ultima_coord_mapa is not None:
+            distancia = self._distancia_m(
+                self._ultima_coord_mapa[0], self._ultima_coord_mapa[1], lat, lon
+            )
+            if distancia < self.DISTANCIA_MINIMA_PONTO_M:
+                return
+
+        ponto = {
+            "lat": lat,
+            "lon": lon,
+            "nota": int(nota),
+            "energia": self.ultima_energia,
+            "precisao": self.gps_accuracy,
+            "timestamp": float(gps_ts),
+        }
+        self.pontos_mapa.append(ponto)
+        self._ultima_coord_mapa = (lat, lon)
+
+        if len(self.pontos_mapa) > self.MAX_PONTOS_MAPA:
+            self.pontos_mapa.pop(0)
+            if self._map_view is not None and self._map_markers:
+                antigo = self._map_markers.pop(0)
+                try:
+                    self._map_view.remove_marker(antigo)
+                except Exception:
+                    pass
+
+        if self._map_view is not None:
+            try:
+                self._criar_marcador(lat, lon, nota)
+            except Exception as exc:
+                self.ids.lbl_registro.text = f"Ponto salvo; falha ao desenhar no mapa: {exc}"
+
+    def abrir_mapa(self):
+        if not MAPVIEW_OK:
+            mensagem = (
+                "A biblioteca de mapa não foi carregada. Recompile o APK com as "
+                "dependências kivy_garden.mapview, requests e openssl.\n\n"
+                f"Detalhe: {MAPVIEW_IMPORT_ERROR[:220]}"
+            )
+            Popup(
+                title="Mapa indisponível",
+                content=Label(text=mensagem, halign="center", valign="middle"),
+                size_hint=(0.9, 0.45),
+            ).open()
+            return
+
+        if self._map_popup is not None:
+            try:
+                self._map_popup.open()
+                return
+            except Exception:
+                self._map_popup = None
+
+        centro_lat = self.gps_lat if self.gps_lat is not None else 0.0
+        centro_lon = self.gps_lon if self.gps_lon is not None else 0.0
+
+        layout = BoxLayout(orientation="vertical", spacing=dp(4), padding=dp(6))
+        topo = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
+        resumo = Label(
+            text=f"Pontos classificados: {len(self.pontos_mapa)}",
+            halign="left", valign="middle"
+        )
+        resumo.bind(size=lambda w, s: setattr(w, "text_size", s))
+        topo.add_widget(resumo)
+        centralizar = Button(text="CENTRAR GPS", size_hint_x=None, width=dp(112))
+        topo.add_widget(centralizar)
+        layout.add_widget(topo)
+
+        fonte_mapa = MapSource(
+            url="https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+            cache_key="osm_tcc",
+            tile_size=256,
+            image_ext="png",
+            attribution="© OpenStreetMap contributors",
+        )
+        mapa = MapView(
+            map_source=fonte_mapa,
+            zoom=17,
+            lat=float(centro_lat),
+            lon=float(centro_lon),
+        )
+        self._map_view = mapa
+        layout.add_widget(mapa)
+
+        legenda = Label(
+            text=(
+                "1 Amarelo-claro   2 Amarelo-escuro   3 Laranja   "
+                "4 Vermelho   5 Roxo\n"
+                "Nota 0: sem marcador  |  © OpenStreetMap contributors"
+            ),
+            size_hint_y=None,
+            height=dp(42),
+            font_size="10sp",
+            halign="center",
+            valign="middle",
+        )
+        legenda.bind(size=lambda w, s: setattr(w, "text_size", s))
+        layout.add_widget(legenda)
+
+        popup = Popup(
+            title="Mapa de irregularidade do pavimento",
+            content=layout,
+            size_hint=(0.98, 0.98),
+            auto_dismiss=True,
+        )
+        self._map_popup = popup
+        centralizar.bind(
+            on_release=lambda *_: mapa.center_on(self.gps_lat, self.gps_lon)
+            if self.gps_lat is not None and self.gps_lon is not None else None
+        )
+
+        # Reconstroi os pontos da coleta atual. Não existe linha ligando marcadores.
+        for ponto in self.pontos_mapa:
+            try:
+                self._criar_marcador(ponto["lat"], ponto["lon"], ponto["nota"])
+            except Exception:
+                pass
+
+        def ao_fechar(*_):
+            try:
+                mapa.unload()
+            except Exception:
+                pass
+            self._map_view = None
+            self._map_markers = []
+            self._map_popup = None
+
+        popup.bind(on_dismiss=ao_fechar)
+        popup.open()
+
     def get_acceleration(self, dt):
+        """Lê o acelerômetro, processa a energia e registra a amostra quando gravando."""
         if not self.sensor_ativo:
             return
 
@@ -579,155 +914,184 @@ class AccelerometerScreen(BoxLayout):
             acceleration = accelerometer.acceleration
             if not acceleration or len(acceleration) < 3:
                 return
-            if any(v is None for v in acceleration[:3]):
+            if any(value is None for value in acceleration[:3]):
                 return
 
-            x, y, z = [float(v) for v in acceleration[:3]]
+            x, y, z = (float(value) for value in acceleration[:3])
+            magnitude = math.sqrt(x * x + y * y + z * z)
             now = time.monotonic()
-            current = {"x": x, "y": y, "z": z}
-
-            # Filtro passa-alta IIR de primeira ordem, fc = 1 Hz,
-            # aplicado separadamente aos eixos X, Y e Z.
-            if self.hp_prev_time is None:
-                filtered = {"x": 0.0, "y": 0.0, "z": 0.0}
-            else:
-                sample_dt = now - self.hp_prev_time
-                if sample_dt <= 0:
-                    sample_dt = 0.05
-                rc = 1.0 / (2.0 * math.pi * self.hp_cutoff_hz)
-                alpha = rc / (rc + sample_dt)
-                filtered = {}
-                for axis in ("x", "y", "z"):
-                    previous_input = self.hp_prev_input[axis]
-                    previous_output = self.hp_prev_output[axis]
-                    if previous_input is None:
-                        filtered[axis] = 0.0
-                    else:
-                        filtered[axis] = alpha * (
-                            previous_output + current[axis] - previous_input
-                        )
-
-            self.hp_prev_input = current
-            self.hp_prev_output = filtered.copy()
-            self.hp_prev_time = now
-
-            # A magnitude é calculada DEPOIS de filtrar individualmente os eixos.
-            filtered_magnitude = math.sqrt(
-                filtered["x"] ** 2 + filtered["y"] ** 2 + filtered["z"] ** 2
+            sample_interval = (
+                now - self.ultimo_tempo_amostra
+                if self.ultimo_tempo_amostra is not None else 0.05
             )
-            magnitude = math.sqrt(x*x + y*y + z*z)
+            if sample_interval <= 0:
+                sample_interval = 0.05
+            self.ultimo_tempo_amostra = now
 
-            # RMS móvel das últimas 20 amostras da magnitude filtrada.
-            self.rms_window.append(filtered_magnitude)
-            if len(self.rms_window) > self.rms_window_size:
-                self.rms_window.pop(0)
+            if not self.gravando:
+                if now >= self.proxima_atualizacao_ui:
+                    self.ids.lbl_dados.text = (
+                        f"Eixo X: {x:7.2f} m/s²\n"
+                        f"Eixo Y: {y:7.2f} m/s²\n"
+                        f"Eixo Z: {z:7.2f} m/s²"
+                    )
+                    self.ids.lbl_magnitude.text = f"Magnitude: {magnitude:.2f} m/s²"
+                    self.ids.lbl_acel_status.text = "Acelerômetro: DADOS RECEBIDOS"
+                    self.proxima_atualizacao_ui = now + 0.10
+                return
 
-            if len(self.rms_window) == self.rms_window_size:
-                self.rms_magnitude = math.sqrt(
-                    sum(value * value for value in self.rms_window)
-                    / self.rms_window_size
+            media, corrigida, energia, nota, cor = self.processar_magnitude(magnitude)
+
+            if now >= self.proxima_atualizacao_ui:
+                self.ids.lbl_dados.text = (
+                    f"Eixo X: {x:7.2f} m/s²\n"
+                    f"Eixo Y: {y:7.2f} m/s²\n"
+                    f"Eixo Z: {z:7.2f} m/s²"
                 )
-                rms_text = f"RMS (20 amostras): {self.rms_magnitude:.4f} m/s²"
-            else:
-                self.rms_magnitude = None
-                rms_text = f"RMS: aguardando {self.rms_window_size - len(self.rms_window)} amostras"
+                self.ids.lbl_magnitude.text = f"Magnitude: {magnitude:.2f} m/s²"
+                self.ids.lbl_acel_status.text = "Acelerômetro: PROCESSANDO EM TEMPO REAL"
+                self._atualizar_interface_classificacao(energia, nota, cor)
+                self.proxima_atualizacao_ui = now + 0.10
 
-            self.ids.lbl_dados.text = (
-                f"Eixo X: {x:7.2f} m/s²\n"
-                f"Eixo Y: {y:7.2f} m/s²\n"
-                f"Eixo Z: {z:7.2f} m/s²"
+            if energia is not None:
+                self._registrar_ponto_classificado(nota)
+
+            timestamp = time.time()
+            tempo = timestamp - self.inicio_gravacao
+            gps_age = (
+                timestamp - self.gps_timestamp
+                if self.gps_timestamp is not None else None
             )
-            self.ids.lbl_magnitude.text = f"Magnitude: {magnitude:.2f} m/s²"
-            if "lbl_rms" in self.ids:
-                self.ids.lbl_rms.text = rms_text
 
-            self.ids.lbl_acel_status.text = "Acelerômetro: DADOS RECEBIDOS"
+            linha = [
+                str(self.total_amostras + 1),
+                f"{timestamp:.3f}",
+                f"{tempo:.4f}",
+                f"{sample_interval:.5f}",
+                f"{(1.0 / sample_interval):.3f}",
+                f"{x:.5f}",
+                f"{y:.5f}",
+                f"{z:.5f}",
+                f"{magnitude:.5f}",
+                "" if media is None else f"{media:.6f}",
+                "" if corrigida is None else f"{corrigida:.6f}",
+                "" if energia is None else f"{energia:.6f}",
+                "" if nota is None else str(nota),
+                "" if not cor else cor,
+                "" if self.gps_lat is None else f"{self.gps_lat:.8f}",
+                "" if self.gps_lon is None else f"{self.gps_lon:.8f}",
+                "" if self.gps_alt is None else f"{self.gps_alt:.3f}",
+                "" if self.gps_speed is None else f"{self.gps_speed:.5f}",
+                "" if self.gps_accuracy is None else f"{self.gps_accuracy:.3f}",
+                "" if gps_age is None else f"{gps_age:.3f}",
+                self.gps_source,
+                self.gps_speed_source,
+            ]
 
-            if self.gravando and self.writer:
-                self._registrar_amostra_segmento(self.rms_magnitude, time.monotonic())
-                tempo = time.time() - self.inicio_gravacao
-                self.writer.writerow([
-                    f"{tempo:.3f}",
-                    f"{x:.4f}",
-                    f"{y:.4f}",
-                    f"{z:.4f}",
-                    f"{magnitude:.4f}",
-                    f"{filtered['x']:.4f}",
-                    f"{filtered['y']:.4f}",
-                    f"{filtered['z']:.4f}",
-                    f"{filtered_magnitude:.4f}",
-                    "" if self.rms_magnitude is None else f"{self.rms_magnitude:.4f}",
-                    "" if self.gps_lat is None else f"{self.gps_lat:.8f}",
-                    "" if self.gps_lon is None else f"{self.gps_lon:.8f}",
-                    "" if self.gps_alt is None else f"{self.gps_alt:.3f}",
-                    "" if self.gps_speed is None else f"{self.gps_speed:.4f}",
-                    "" if self.gps_accuracy is None else f"{self.gps_accuracy:.3f}",
-                    f"{self.distancia_acumulada_m:.3f}",
-                    str(self.segmento_atual_id),
-                    f"{self.distancia_acumulada_m - self.segmento_atual_id * self.segmento_tamanho_m:.3f}",
-                ])
-                self.total_amostras += 1
-                self.arquivo.flush()
+            self.writer_coleta.writerow(linha)
+            self.linhas_desde_flush += 1
+            if (
+                self.linhas_desde_flush >= 20
+                or time.monotonic() - self.ultimo_flush >= 1.0
+            ):
+                self.arquivo_coleta.flush()
+                self.linhas_desde_flush = 0
+                self.ultimo_flush = time.monotonic()
+
+            self.total_amostras += 1
+            if now >= getattr(self, "proxima_atualizacao_status", 0.0):
+                status_nota = f" | nota atual: {nota}" if nota is not None else " | calculando janela"
                 self.ids.lbl_registro.text = (
-                    f"Gravando: {self.total_amostras} amostras | "
-                    f"GPS: {'OK' if self.gps_lat is not None else 'aguardando'}"
+                    f"Coletando: {self.total_amostras} amostras | "
+                    f"Pontos no mapa: {len(self.pontos_mapa)}"
+                    f"{status_nota}"
                 )
+                self.proxima_atualizacao_status = now + 1.0
 
-        except Exception as e:
+        except Exception as exc:
             self.ids.lbl_acel_status.text = "Acelerômetro: erro na leitura"
             if not self.gravando:
-                self.ids.lbl_registro.text = f"Erro na leitura: {e}"
+                self.ids.lbl_registro.text = f"Erro na leitura: {exc}"
 
-    def iniciar_gravacao(self):
+    def iniciar_gravacao(self, modo="completa"):
         if not self.sensor_ativo:
             self.ids.lbl_registro.text = "Acelerômetro não está disponível."
             return
         try:
-            nome = time.strftime("acelerometro_gps_%Y%m%d_%H%M%S.csv")
+            if self.gravando:
+                self.ids.lbl_registro.text = "Já existe uma coleta em andamento."
+                return
+            if getattr(self, "coleta_pendente_exportacao", False):
+                self.ids.lbl_registro.text = "Salve a coleta anterior antes de iniciar outra."
+                return
+
+            self.modo_coleta = "completa"
+            self.nome_csv_atual = time.strftime("acelerometro_gps_%Y%m%d_%H%M%S.csv")
+            self.inicio_gravacao = time.time()
+            self.total_amostras = 0
+            self.ultimo_tempo_amostra = None
+            self._reiniciar_processamento()
+            self._limpar_pontos_mapa()
+            self.proxima_atualizacao_ui = 0.0
+            self.proxima_atualizacao_status = 0.0
+            self.caminho_temporario = None
+            self.arquivo_coleta = None
+            self.writer_coleta = None
+
             app = App.get_running_app()
-            self.caminho_temporario = os.path.join(app.user_data_dir, nome)
-            self.arquivo = open(self.caminho_temporario, "w", newline="", encoding="utf-8")
-            self.writer = csv.writer(self.arquivo)
-            self.writer.writerow([
-                "tempo_s",
-                "aceleracao_x_m_s2",
-                "aceleracao_y_m_s2",
-                "aceleracao_z_m_s2",
-                "magnitude_m_s2",
-                "aceleracao_x_filtrada_hp_1hz_m_s2",
-                "aceleracao_y_filtrada_hp_1hz_m_s2",
-                "aceleracao_z_filtrada_hp_1hz_m_s2",
-                "magnitude_filtrada_hp_1hz_m_s2",
-                "rms_magnitude_filtrada_hp_1hz_20_amostras_m_s2",
+            self.caminho_temporario = os.path.join(app.user_data_dir, self.nome_csv_atual)
+            campos = [
+                "numero_amostra",
+                "timestamp_epoch_s",
+                "tempo_desde_inicio_s",
+                "intervalo_amostra_s",
+                "frequencia_amostragem_hz",
+                "aceleracao_x_bruta_m_s2",
+                "aceleracao_y_bruta_m_s2",
+                "aceleracao_z_bruta_m_s2",
+                "magnitude_bruta_m_s2",
+                "media_movel_magnitude_m_s2",
+                "magnitude_corrigida_m_s2",
+                "energia_janela_20_amostras",
+                "nota_irregularidade",
+                "cor_classificacao",
                 "gps_latitude",
                 "gps_longitude",
                 "gps_altitude_m",
                 "gps_velocidade_m_s",
                 "gps_precisao_m",
-                "distancia_acumulada_estimada_m",
-                "segmento_id_10m",
-                "distancia_dentro_segmento_m"
-            ])
-            self.inicio_gravacao = time.time()
-            self.total_amostras = 0
-            self.distancia_acumulada_m = 0.0
-            self.ultimo_tempo_distancia = None
-            self.segmento_atual_id = 0
-            self.segmento_atual = self._novo_segmento(0)
-            self.segmentos_finalizados = []
-            self.caminho_resumo_temporario = None
-            self.hp_prev_input = {"x": None, "y": None, "z": None}
-            self.hp_prev_output = {"x": 0.0, "y": 0.0, "z": 0.0}
-            self.hp_prev_time = None
-            self.rms_window = []
-            self.rms_magnitude = None
-            if "lbl_rms" in self.ids:
-                self.ids.lbl_rms.text = "RMS: aguardando 20 amostras"
+                "gps_idade_s",
+                "gps_fonte_localizacao",
+                "gps_fonte_velocidade",
+            ]
+
+            self.arquivo_coleta = open(
+                self.caminho_temporario, "w", newline="", encoding="utf-8"
+            )
+            self.writer_coleta = csv.writer(self.arquivo_coleta)
+            self.writer_coleta.writerow(campos)
+            self.arquivo_coleta.flush()
+            self.linhas_desde_flush = 0
+            self.ultimo_flush = time.monotonic()
+            self.coleta_pendente_exportacao = True
+
             self.gravando = True
             self.ids.btn_gravar.text = "PARAR COLETA"
-            self.ids.lbl_registro.text = "Gravando: 0 amostras"
-        except Exception as e:
-            self.ids.lbl_registro.text = f"Erro ao criar arquivo: {e}"
+            self.ids.lbl_registro.text = (
+                "Coleta iniciada. Energia e nota estão sendo calculadas no celular em tempo real."
+            )
+            self.ids.lbl_caminho.text = ""
+
+        except Exception as exc:
+            self.gravando = False
+            self.writer_coleta = None
+            if self.arquivo_coleta is not None:
+                try:
+                    self.arquivo_coleta.close()
+                except Exception:
+                    pass
+            self.arquivo_coleta = None
+            self.ids.lbl_registro.text = f"Erro ao iniciar coleta: {exc}"
 
     def _salvar_arquivo_na_pasta_downloads(self, caminho_origem):
         if not caminho_origem or not os.path.isfile(caminho_origem):
@@ -794,29 +1158,18 @@ class AccelerometerScreen(BoxLayout):
     def parar_gravacao(self):
         self.gravando = False
         try:
-            if self.arquivo:
-                self.arquivo.flush()
-                self.arquivo.close()
-            self.arquivo = None
-            self.writer = None
-            # Fecha o último segmento e gera o segundo CSV (resumo estatístico).
-            self._fechar_segmento_atual()
-            caminho_resumo = self._gerar_csv_resumo_segmentos()
-            destino_bruto = self._salvar_arquivo_na_pasta_downloads(self.caminho_temporario)
-            destino_resumo = self._salvar_arquivo_na_pasta_downloads(caminho_resumo)
-            if destino_bruto and destino_resumo:
-                self.ids.lbl_caminho.text = "2 CSVs salvos em: Downloads/RegistroGPS/"
-                self.ids.lbl_registro.text = (f"Coleta salva: {self.total_amostras} amostras | "
-                                               f"{len(self.segmentos_finalizados)} segmentos | "
-                                               f"distância estimada: {self.distancia_acumulada_m:.1f} m")
-            elif destino_bruto:
-                self.ids.lbl_caminho.text = "CSV bruto salvo; falha ao salvar resumo de segmentos."
-                self.ids.lbl_registro.text = "A coleta foi salva, mas o resumo não foi copiado."
-            else:
-                self.ids.lbl_caminho.text = "CSVs criados no app, mas não foram copiados."
-                self.ids.lbl_registro.text = "Falha ao copiar os arquivos para Downloads/RegistroGPS"
-        except Exception as e:
-            self.ids.lbl_registro.text = f"Erro ao salvar: {e}\n{traceback.format_exc()}"
+            if self.arquivo_coleta is not None:
+                self.arquivo_coleta.flush()
+                self.arquivo_coleta.close()
+            self.arquivo_coleta = None
+            self.writer_coleta = None
+            self.ids.lbl_registro.text = (
+                f"Coleta finalizada: {self.total_amostras} amostras. "
+                "Toque em SALVAR CSV para exportar."
+            )
+            self.ids.lbl_caminho.text = "CSV bruto no armazenamento do app; aguardando exportação."
+        except Exception as exc:
+            self.ids.lbl_registro.text = f"Erro ao finalizar coleta: {exc}"
         finally:
             self.ids.btn_gravar.text = "INICIAR COLETA"
 
@@ -824,9 +1177,17 @@ class AccelerometerScreen(BoxLayout):
         if self.gravando:
             self.parar_gravacao()
         else:
-            self.iniciar_gravacao()
+            self.iniciar_gravacao(modo="completa")
 
     def disable_sensor(self):
+        try:
+            if self._map_view is not None:
+                self._map_view.unload()
+                self._map_view = None
+                self._map_markers = []
+                self._map_popup = None
+        except Exception:
+            pass
         try:
             if self._gps_poll_event is not None:
                 self._gps_poll_event.cancel()
@@ -835,7 +1196,12 @@ class AccelerometerScreen(BoxLayout):
             pass
         try:
             if self.gravando:
-                self.parar_gravacao()
+                self.gravando = False
+            if self.arquivo_coleta is not None:
+                self.arquivo_coleta.flush()
+                self.arquivo_coleta.close()
+            self.arquivo_coleta = None
+            self.writer_coleta = None
         except Exception:
             pass
         try:
@@ -878,7 +1244,8 @@ class AccelerometerApp(App):
 
     def build(self):
         self._ativar_tela_cheia_android()
-        return AccelerometerScreen()
+        self.screen = AccelerometerScreen()
+        return self.screen
 
     def on_resume(self):
         self._ativar_tela_cheia_android()
