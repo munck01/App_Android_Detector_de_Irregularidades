@@ -1,4 +1,8 @@
-# Teste Acelerometro — v2.6.0 Processamento em tempo real
+# Teste Acelerometro — v2.6.1 Processamento em tempo real
+
+## Alteração da versão 2.6.1
+- A localização GPS utiliza exclusivamente o Android LocationManager (Pyjnius). O GPS do Plyer foi removido.
+- O Plyer continua nas dependências e é utilizado somente para a leitura do acelerômetro.
 
 ## O que esta versão faz
 - Lê o acelerômetro nominalmente a 20 amostras por segundo.

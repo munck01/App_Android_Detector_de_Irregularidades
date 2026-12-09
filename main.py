@@ -23,11 +23,6 @@ try:
 except Exception:
     PLYER_ACEL_OK = False
 
-try:
-    from plyer import gps
-    PLYER_GPS_OK = True
-except Exception:
-    PLYER_GPS_OK = False
 
 # O mapa é opcional no desktop, mas é incluído nas dependências do APK.
 # Se a biblioteca não carregar, a coleta continua funcionando normalmente.
@@ -249,9 +244,6 @@ class AccelerometerScreen(BoxLayout):
         if platform != "android":
             self.ids.lbl_gps.text = "GPS: disponível somente no Android"
             return
-        if not PLYER_GPS_OK:
-            self.ids.lbl_gps.text = "GPS: Plyer indisponível"
-
         try:
             from android.permissions import request_permissions, Permission, check_permission
             fine = check_permission(Permission.ACCESS_FINE_LOCATION)
@@ -398,13 +390,6 @@ class AccelerometerScreen(BoxLayout):
                 self.gps_ativo = False
                 self.ids.lbl_gps.text = "GPS: nenhum provedor disponível."
 
-            # Plyer continua como segunda fonte.
-            if PLYER_GPS_OK:
-                try:
-                    gps.configure(on_location=self.on_location, on_status=self.on_gps_status)
-                    gps.start(minTime=1000, minDistance=0)
-                except Exception:
-                    pass
 
         except Exception as e:
             self.gps_ativo = False
@@ -545,7 +530,7 @@ class AccelerometerScreen(BoxLayout):
         return 2 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1 - a)))
 
     def _calcular_velocidade_coordenadas(self, lat, lon, agora, accuracy=None):
-        """Calcula velocidade quando o Android/Plyer não fornece a velocidade."""
+        """Calcula velocidade quando o LocationManager não fornece a velocidade."""
         if (self.last_speed_lat is None or self.last_speed_lon is None
                 or self.last_speed_time is None):
             return None
@@ -587,45 +572,6 @@ class AccelerometerScreen(BoxLayout):
                 f"Precisão: {self.fmt(self.gps_accuracy)} m\n"
                 f"Timestamp: {self.fmt(self.gps_timestamp)}"
             )
-        except Exception:
-            pass
-
-    def on_location(self, **kwargs):
-        try:
-            agora = time.time()
-            self.gps_lat = float(kwargs.get("lat")) if kwargs.get("lat") is not None else self.gps_lat
-            self.gps_lon = float(kwargs.get("lon")) if kwargs.get("lon") is not None else self.gps_lon
-            self.gps_alt = float(kwargs.get("altitude")) if kwargs.get("altitude") is not None else self.gps_alt
-            self.gps_accuracy = float(kwargs.get("accuracy")) if kwargs.get("accuracy") is not None else self.gps_accuracy
-
-            if kwargs.get("speed") is not None:
-                self.gps_speed = max(0.0, float(kwargs.get("speed")))
-                self.gps_speed_source = "Plyer GPS"
-            elif self.gps_lat is not None and self.gps_lon is not None:
-                speed = self._calcular_velocidade_coordenadas(
-                    self.gps_lat, self.gps_lon, agora, self.gps_accuracy
-                )
-                if speed is not None:
-                    self.gps_speed = speed
-                    self.gps_speed_source = "calculada pelas coordenadas"
-
-            if self.gps_lat is not None and self.gps_lon is not None:
-                self.last_speed_lat = self.gps_lat
-                self.last_speed_lon = self.gps_lon
-                self.last_speed_time = agora
-
-            self.gps_timestamp = agora
-            self.gps_source = "Plyer GPS"
-            self.last_location_time = agora
-            self._atualizar_status_gps()
-        except Exception:
-            pass
-
-    def on_gps_status(self, stype, status):
-        try:
-            if status == "provider-disabled":
-                self.gps_ativo = False
-                self.ids.lbl_gps.text = "GPS: desativado"
         except Exception:
             pass
 
@@ -1212,11 +1158,6 @@ class AccelerometerScreen(BoxLayout):
         try:
             if self._location_manager is not None and self._gps_listener is not None:
                 self._location_manager.removeUpdates(self._gps_listener)
-        except Exception:
-            pass
-        try:
-            if PLYER_GPS_OK:
-                gps.stop()
         except Exception:
             pass
 
