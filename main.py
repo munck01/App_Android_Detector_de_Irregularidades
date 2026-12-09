@@ -14,8 +14,15 @@ import csv
 import os
 import time
 import traceback
+from datetime import datetime
 from collections import deque
 from kivy.metrics import dp
+from kivy.properties import BooleanProperty
+
+try:
+    from gps_correction import LocalTrajectoryCorrector
+except Exception:
+    LocalTrajectoryCorrector = None
 
 try:
     from plyer import accelerometer
@@ -36,10 +43,14 @@ except Exception as exc:
 
 
 class AccelerometerScreen(BoxLayout):
+    # Disponível antes de o Kivy aplicar as regras do arquivo KV.
+    gravando = BooleanProperty(False)
+
     JANELA_MEDIA = 20
     JANELA_ENERGIA = 20
     GPS_IDADE_MAX_MAPA_S = 5.0
     DISTANCIA_MINIMA_PONTO_M = 2.0
+    GPS_PREFERENCIA_GPS_ACURACIA_M = 10.0
     MAX_PONTOS_MAPA = 1500
 
     CORES_NOTAS = {
@@ -60,6 +71,7 @@ class AccelerometerScreen(BoxLayout):
         self.arquivo = None
         self.writer = None
         self.caminho_temporario = None
+        self.coleta_pendente_exportacao = False
         self.inicio_gravacao = 0.0
         self.total_amostras = 0
         # Os dados brutos são gravados continuamente em arquivo privado do app,
@@ -92,6 +104,8 @@ class AccelerometerScreen(BoxLayout):
         self._map_markers = []
         self._ultimo_gps_processado_mapa = None
         self._ultima_coord_mapa = None
+        self._gps_corrector = LocalTrajectoryCorrector() if LocalTrajectoryCorrector else None
+        self._gps_ajustes_por_timestamp = {}
 
         # Metadados definidos pelo pesquisador antes de cada passagem.
         self.metadados_coleta = {
@@ -115,6 +129,7 @@ class AccelerometerScreen(BoxLayout):
         self.gps_accuracy = None
         self.gps_timestamp = None
         self.gps_source = "nenhuma"
+        self.gps_provider = "desconhecido"
         self.gps_speed_source = "nenhuma"
 
         self.last_speed_lat = None
@@ -126,10 +141,14 @@ class AccelerometerScreen(BoxLayout):
         self._gps_listener = None
         self.last_csv_uri = None
         self._gps_poll_event = None
-        self._last_android_location_ms = None
+        self._last_android_location_ms = None  # compatibilidade com versões anteriores
+        self._last_location_ms_by_provider = {}
+        self._locations_by_provider = {}
+        self._selected_location_key = None
 
         Clock.schedule_once(lambda dt: self.iniciar_sensores(), 0.2)
         Clock.schedule_once(lambda dt: self.iniciar_gps(), 0.5)
+        Clock.schedule_once(lambda dt: self._atualizar_botoes_coleta(), 0.3)
 
     def limpar_dados_memoria(self):
         if self.gravando:
@@ -153,13 +172,75 @@ class AccelerometerScreen(BoxLayout):
             destino = self._salvar_arquivo_na_pasta_downloads(self.caminho_temporario)
             if destino:
                 self.coleta_pendente_exportacao = False
-                self.ids.lbl_caminho.text = "1 CSV salvo em Downloads/RegistroGPS/"
-                self.ids.lbl_registro.text = "CSV bruto salvo com sucesso. Pode iniciar a próxima coleta."
+                self.ids.lbl_caminho.text = "CSV salvo em Downloads/RegistroGPS/"
+                self.ids.lbl_registro.text = "Coleta salva. Você já pode iniciar outra coleta."
+                self._atualizar_botoes_coleta()
             else:
                 self.ids.lbl_caminho.text = "O CSV continua no armazenamento privado do app."
                 self.ids.lbl_registro.text = "Não foi possível copiar o CSV. Tente novamente."
         except Exception as exc:
             self.ids.lbl_registro.text = f"Erro ao salvar CSV: {exc}"
+
+    def _atualizar_botoes_coleta(self):
+        """Mostra apenas as ações compatíveis com o estado atual da coleta."""
+        try:
+            pendente = bool(getattr(self, "coleta_pendente_exportacao", False))
+            self.ids.btn_gravar.text = "FINALIZAR COLETA" if self.gravando else "INICIAR COLETA"
+            self.ids.btn_salvar.disabled = self.gravando or not pendente
+            self.ids.btn_descartar.disabled = self.gravando or not pendente
+            self.ids.btn_salvar.opacity = 1 if (not self.gravando and pendente) else 0.42
+            self.ids.btn_descartar.opacity = 1 if (not self.gravando and pendente) else 0.42
+            self.ids.btn_gravar.disabled = not self.sensor_ativo
+        except Exception:
+            pass
+
+    def confirmar_descarte_coleta(self):
+        """Pede confirmação antes de apagar o CSV temporário da coleta atual."""
+        if self.gravando:
+            self.ids.lbl_registro.text = "Finalize a coleta antes de descartá-la."
+            return
+        if not getattr(self, "coleta_pendente_exportacao", False):
+            self.ids.lbl_registro.text = "Não há coleta pendente para descartar."
+            return
+        layout = BoxLayout(orientation="vertical", spacing=dp(12), padding=dp(14))
+        layout.add_widget(Label(
+            text="Esta coleta será apagada e não poderá ser recuperada. Deseja continuar?",
+            halign="center", valign="middle"
+        ))
+        botoes = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(10))
+        cancelar = Button(text="CANCELAR", font_size="14sp")
+        descartar = Button(text="DESCARTAR", font_size="14sp", background_normal="", background_color=(0.72, 0.20, 0.20, 1))
+        botoes.add_widget(cancelar)
+        botoes.add_widget(descartar)
+        layout.add_widget(botoes)
+        popup = Popup(title="Descartar coleta?", content=layout, size_hint=(0.88, 0.38), auto_dismiss=False)
+        cancelar.bind(on_release=lambda *_: popup.dismiss())
+        descartar.bind(on_release=lambda *_: (popup.dismiss(), self.descartar_coleta()))
+        popup.open()
+
+    def descartar_coleta(self):
+        """Apaga o arquivo temporário e reinicia o estado para uma nova coleta."""
+        if self.gravando:
+            self.ids.lbl_registro.text = "Finalize a coleta antes de descartá-la."
+            return
+        try:
+            caminho = self.caminho_temporario
+            if caminho and os.path.isfile(caminho):
+                os.remove(caminho)
+            self.caminho_temporario = None
+            self.nome_csv_atual = None
+            self.coleta_pendente_exportacao = False
+            self.total_amostras = 0
+            self.ultimo_tempo_amostra = None
+            self._reiniciar_processamento()
+            self._limpar_pontos_mapa()
+            self.ids.lbl_energia.text = "Energia: aguardando coleta"
+            self.ids.lbl_classificacao.text = "Nota: --"
+            self.ids.lbl_registro.text = "Coleta descartada. Você já pode iniciar uma nova."
+            self.ids.lbl_caminho.text = ""
+            self._atualizar_botoes_coleta()
+        except Exception as exc:
+            self.ids.lbl_registro.text = f"Não foi possível descartar a coleta: {exc}"
 
     # ---------- METADADOS DA COLETA ----------
     def abrir_configuracao_coleta(self):
@@ -227,17 +308,20 @@ class AccelerometerScreen(BoxLayout):
     # ---------- ACELERÔMETRO ----------
     def iniciar_sensores(self):
         if not PLYER_ACEL_OK:
-            self.ids.lbl_origem.text = "Status: acelerômetro indisponível"
+            self.ids.lbl_origem.text = "Acelerômetro indisponível"
             self.ids.lbl_dados.text = "Não foi possível carregar o acelerômetro."
+            self._atualizar_botoes_coleta()
             return
         try:
             accelerometer.enable()
             self.sensor_ativo = True
-            self.ids.lbl_origem.text = "Status: acelerômetro ativado"
+            self.ids.lbl_origem.text = "Sistema pronto para coleta"
+            self._atualizar_botoes_coleta()
             Clock.schedule_interval(self.get_acceleration, 0.05)
         except Exception as e:
-            self.ids.lbl_origem.text = "Status: erro no acelerômetro"
+            self.ids.lbl_origem.text = "Erro no acelerômetro"
             self.ids.lbl_dados.text = f"Erro: {e}"
+            self._atualizar_botoes_coleta()
 
     # ---------- GPS / PERMISSÕES ----------
     def iniciar_gps(self):
@@ -324,6 +408,23 @@ class AccelerometerScreen(BoxLayout):
                 def onLocationChanged(self, location):
                     self.owner._receber_localizacao_android(location)
 
+                # Android 12 (API 31) ou superior também pode entregar várias
+                # posições em um único callback. O nome Java é o mesmo, mas
+                # a assinatura List<Location> é diferente da assinatura acima.
+                @java_method("(Ljava/util/List;)V", name="onLocationChanged")
+                def onLocationChangedBatch(self, locations):
+                    try:
+                        if locations is None:
+                            return
+                        # O Android garante a ordem cronológica do lote
+                        # (da posição mais antiga para a mais recente).
+                        for index in range(int(locations.size())):
+                            location = locations.get(index)
+                            if location is not None:
+                                self.owner._receber_localizacao_android(location)
+                    except Exception as exc:
+                        self.owner.last_gps_error = f"Erro no lote de localizações: {exc}"
+
                 @java_method("(Ljava/lang/String;)V")
                 def onProviderEnabled(self, provider):
                     Clock.schedule_once(lambda dt: self.owner._iniciar_gps_apos_permissao(), 0)
@@ -365,13 +466,13 @@ class AccelerometerScreen(BoxLayout):
                 except Exception:
                     pass
 
-            # Última localização conhecida acelera a primeira resposta.
+            # Guarda as últimas localizações conhecidas separadamente por provedor.
+            # A seleção não é feita apenas pelo timestamp mais recente.
             for provider in (LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER):
                 try:
                     loc = self._location_manager.getLastKnownLocation(provider)
                     if loc is not None:
                         self._receber_localizacao_android(loc)
-                        break
                 except Exception:
                     pass
 
@@ -413,9 +514,7 @@ class AccelerometerScreen(BoxLayout):
             from jnius import autoclass
             LocationManager = autoclass("android.location.LocationManager")
 
-            melhor = None
-            melhor_tempo = -1
-
+            encontrou = False
             for provider in (
                 LocationManager.GPS_PROVIDER,
                 LocationManager.NETWORK_PROVIDER,
@@ -424,22 +523,14 @@ class AccelerometerScreen(BoxLayout):
                     if not manager.isProviderEnabled(provider):
                         continue
                     location = manager.getLastKnownLocation(provider)
-                    if location is None:
-                        continue
-
-                    try:
-                        tempo = int(location.getTime())
-                    except Exception:
-                        tempo = 0
-
-                    if tempo > melhor_tempo:
-                        melhor = location
-                        melhor_tempo = tempo
+                    if location is not None:
+                        self._receber_localizacao_android(location)
+                        encontrou = True
                 except Exception:
                     continue
 
-            if melhor is not None:
-                self._receber_localizacao_android(melhor)
+            if not encontrou:
+                self._selecionar_localizacao_cache()
 
         except Exception as e:
             self.last_gps_error = str(e)
@@ -468,56 +559,121 @@ class AccelerometerScreen(BoxLayout):
             pass
 
     def _receber_localizacao_android(self, location):
+        """Armazena a posição por provedor e seleciona a melhor fixação disponível."""
         try:
             now = time.time()
+            try:
+                provider = str(location.getProvider() or "desconhecido").lower()
+            except Exception:
+                provider = "desconhecido"
+            if provider not in ("gps", "network"):
+                provider = "gps" if provider in ("fused", "passive") else provider
 
             try:
                 location_ms = int(location.getTime())
             except Exception:
                 location_ms = 0
 
-            # Não reprocessa a mesma posição que o polling encontrou.
-            if location_ms > 0 and location_ms <= (self._last_android_location_ms or 0):
+            previous_ms = self._last_location_ms_by_provider.get(provider, 0)
+            if location_ms > 0 and location_ms <= previous_ms:
+                # Mesmo sem uma nova fixação, reavalia o provedor preferido:
+                # uma localização GPS pode ter envelhecido e a rede virar fallback.
+                self._selecionar_localizacao_cache()
                 return
 
             lat = float(location.getLatitude())
             lon = float(location.getLongitude())
+            if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                return
             alt = float(location.getAltitude()) if location.hasAltitude() else None
             accuracy = float(location.getAccuracy()) if location.hasAccuracy() else None
+            speed = max(0.0, float(location.getSpeed())) if location.hasSpeed() else None
+            timestamp = (location_ms / 1000.0) if location_ms > 0 else now
 
-            speed = None
-            if location.hasSpeed():
-                speed = max(0.0, float(location.getSpeed()))
-                self.gps_speed_source = "sensor GPS"
-            else:
-                speed = self._calcular_velocidade_coordenadas(
-                    lat, lon, now, accuracy
-                )
-                if speed is not None:
-                    self.gps_speed_source = "calculada pelas coordenadas"
-
-            self.gps_lat = lat
-            self.gps_lon = lon
-            self.gps_alt = alt
-            self.gps_accuracy = accuracy
-            self.gps_source = "Android LocationManager"
-
-            if speed is not None:
-                self.gps_speed = speed
-
-            self.last_speed_lat = lat
-            self.last_speed_lon = lon
-            self.last_speed_time = now
-            self.last_location_time = now
-            self.gps_timestamp = (location_ms / 1000.0) if location_ms > 0 else now
-
+            candidate = {
+                "provider": provider,
+                "lat": lat,
+                "lon": lon,
+                "alt": alt,
+                "accuracy": accuracy,
+                "speed": speed,
+                "timestamp": timestamp,
+                "location_ms": location_ms,
+            }
+            self._locations_by_provider[provider] = candidate
             if location_ms > 0:
-                self._last_android_location_ms = location_ms
+                self._last_location_ms_by_provider[provider] = location_ms
+                self._last_android_location_ms = max(
+                    self._last_android_location_ms or 0, location_ms
+                )
 
-            Clock.schedule_once(lambda dt: self._atualizar_status_gps(), 0)
-            # Android LocationManager (caminho usado no Android).
-        except Exception as e:
-            self.last_gps_error = str(e)
+            self._selecionar_localizacao_cache()
+        except Exception as exc:
+            self.last_gps_error = str(exc)
+
+    def _selecionar_localizacao_cache(self):
+        """Prefere GPS preciso; usa a rede como alternativa quando necessário."""
+        now = time.time()
+        candidates = []
+        for provider, candidate in list(self._locations_by_provider.items()):
+            if not candidate:
+                continue
+            age = max(0.0, now - float(candidate["timestamp"]))
+            if age > 15.0:
+                continue
+            accuracy = candidate.get("accuracy")
+            accuracy_score = float(accuracy) if accuracy is not None else 100.0
+            provider_penalty = 0.0 if provider == "gps" else (8.0 if provider == "network" else 12.0)
+            score = accuracy_score + age * 8.0 + provider_penalty
+            candidates.append((score, candidate))
+
+        if not candidates:
+            return
+
+        gps_candidate = self._locations_by_provider.get("gps")
+        if gps_candidate:
+            gps_age = max(0.0, now - float(gps_candidate["timestamp"]))
+            gps_accuracy = gps_candidate.get("accuracy")
+            if gps_age <= 2.5 and gps_accuracy is not None and float(gps_accuracy) <= self.GPS_PREFERENCIA_GPS_ACURACIA_M:
+                escolhido = gps_candidate
+            else:
+                escolhido = min(candidates, key=lambda item: item[0])[1]
+        else:
+            escolhido = min(candidates, key=lambda item: item[0])[1]
+
+        chave = (escolhido["provider"], int(escolhido.get("location_ms") or round(escolhido["timestamp"] * 1000)))
+        if chave == self._selected_location_key:
+            return
+        self._selected_location_key = chave
+
+        lat = float(escolhido["lat"])
+        lon = float(escolhido["lon"])
+        now = time.time()
+        speed = escolhido.get("speed")
+        self.gps_lat = lat
+        self.gps_lon = lon
+        self.gps_alt = escolhido.get("alt")
+        self.gps_accuracy = escolhido.get("accuracy")
+        self.gps_provider = str(escolhido.get("provider", "desconhecido"))
+        self.gps_source = f"Android LocationManager ({self.gps_provider})"
+
+        if speed is not None and self.gps_provider == "gps":
+            self.gps_speed = max(0.0, float(speed))
+            self.gps_speed_source = "sensor GPS"
+        else:
+            calculated = self._calcular_velocidade_coordenadas(
+                lat, lon, now, self.gps_accuracy
+            )
+            if calculated is not None:
+                self.gps_speed = calculated
+                self.gps_speed_source = "calculada pelas coordenadas"
+
+        self.last_speed_lat = lat
+        self.last_speed_lon = lon
+        self.last_speed_time = now
+        self.last_location_time = now
+        self.gps_timestamp = float(escolhido["timestamp"])
+        Clock.schedule_once(lambda dt: self._atualizar_status_gps(), 0)
 
     @staticmethod
     def _distancia_m(lat1, lon1, lat2, lon2):
@@ -554,7 +710,7 @@ class AccelerometerScreen(BoxLayout):
             if self.gps_lat is None or self.gps_lon is None:
                 self.ids.lbl_gps.text = "GPS: aguardando localização..."
                 return
-            age = time.time() - self.gps_timestamp if self.gps_timestamp else 0
+            age = max(0.0, time.time() - self.gps_timestamp) if self.gps_timestamp else 0
             speed_kmh = self.gps_speed * 3.6 if self.gps_speed is not None else None
             speed_txt = f"{self.gps_speed:.2f} m/s | {speed_kmh:.2f} km/h" if speed_kmh is not None else "--"
             acc_txt = f"±{self.gps_accuracy:.1f} m" if self.gps_accuracy is not None else "--"
@@ -648,20 +804,28 @@ class AccelerometerScreen(BoxLayout):
                 f"Energia: aguardando janela ({len(self.janela_corrigida)}/"
                 f"{self.JANELA_ENERGIA})"
             )
-            self.ids.lbl_classificacao.text = "Nota: aguardando processamento"
+            self.ids.lbl_classificacao.text = "—"
+            self.ids.lbl_classificacao.color = (0.88, 0.91, 0.95, 1)
             return
 
         self.ids.lbl_energia.text = f"Energia: {energia:.2f}"
-        if nota == 0:
-            self.ids.lbl_classificacao.text = "Nota: 0 | Sem marcador no mapa"
+        self.ids.lbl_classificacao.text = str(nota)
+        hex_cor = self.CORES_NOTAS.get(nota, ("", None))[1]
+        if hex_cor:
+            self.ids.lbl_classificacao.color = tuple(
+                int(hex_cor[i:i+2], 16) / 255.0 for i in (1, 3, 5)
+            ) + (1,)
         else:
-            self.ids.lbl_classificacao.text = f"Nota: {nota} | Cor: {cor}"
+            self.ids.lbl_classificacao.color = (0.90, 0.94, 1, 1)
 
     # ---------- MAPA ----------
     def _limpar_pontos_mapa(self):
         self.pontos_mapa = []
         self._ultimo_gps_processado_mapa = None
         self._ultima_coord_mapa = None
+        self._gps_ajustes_por_timestamp = {}
+        if self._gps_corrector is not None:
+            self._gps_corrector.reset()
         if self._map_view is not None:
             for marker in list(self._map_markers):
                 try:
@@ -673,7 +837,7 @@ class AccelerometerScreen(BoxLayout):
     def _cor_arquivo_marcador(self, nota):
         return os.path.join(os.path.dirname(__file__), f"marcador_nota_{int(nota)}.png")
 
-    def _criar_marcador(self, latitude, longitude, nota):
+    def _criar_marcador(self, latitude, longitude, nota, ponto=None):
         marker = MapMarker(
             lat=float(latitude),
             lon=float(longitude),
@@ -682,76 +846,343 @@ class AccelerometerScreen(BoxLayout):
             anchor_y=0.5,
             size=(dp(20), dp(20)),
         )
+        if ponto is not None:
+            # MapMarker possui ButtonBehavior; o toque abre apenas uma janela
+            # informativa e não interfere no processamento ou na gravação.
+            marker.bind(on_release=lambda *_args, dados=ponto: self._abrir_detalhes_ponto(dados))
         self._map_view.add_marker(marker)
         self._map_markers.append(marker)
 
+    @staticmethod
+    def _formatar_horario_ponto(timestamp):
+        try:
+            return datetime.fromtimestamp(float(timestamp)).strftime("%d/%m/%Y %H:%M:%S")
+        except (TypeError, ValueError, OSError, OverflowError):
+            return "Não disponível"
+
+    @staticmethod
+    def _formatar_numero_ponto(valor, casas=2, sufixo=""):
+        try:
+            numero = float(valor)
+            if not math.isfinite(numero):
+                return "Não disponível"
+            return f"{numero:.{casas}f}{sufixo}"
+        except (TypeError, ValueError):
+            return "Não disponível"
+
+    @staticmethod
+    def _descricao_confianca_ponto(confianca):
+        descricoes = {
+            "alta": "Alta",
+            "estimada": "Estimativa",
+            "baixa": "Baixa",
+            "nao_avaliada": "Não avaliada",
+        }
+        chave = str(confianca or "nao_avaliada").strip().lower()
+        return descricoes.get(chave, str(confianca or "Não avaliada"))
+
+    @staticmethod
+    def _descricao_metodo_ajuste_ponto(metodo):
+        descricoes = {
+            "gps_original_ancora_confiavel": "GPS original — âncora",
+            "interpolacao_entre_fixes_confiaveis": "Interpolação temporal",
+            "gps_original_sem_ancora_anterior": "GPS original — sem âncora anterior",
+            "gps_original_intervalo_incompativel": "GPS original — intervalo incompatível",
+            "gps_original_sem_ancora_proxima": "GPS original — sem âncora próxima",
+            "gps_original_sem_ancora_final": "GPS original — sem âncora final",
+            "gps_original_fora_de_ordem": "GPS original — fora de ordem",
+            "gps_original_sem_corretor": "GPS original — sem correção",
+        }
+        chave = str(metodo or "").strip()
+        return descricoes.get(chave, chave.replace("_", " ").capitalize() or "Não informado")
+
+    def _abrir_detalhes_ponto(self, ponto):
+        """Exibe metadados do ponto selecionado; não altera os dados da coleta."""
+        try:
+            nota = int(ponto.get("nota", 0))
+            nome_cor = self.CORES_NOTAS.get(nota, ("", None))[1]
+            cor_nota = (0.95, 0.95, 0.95, 1)
+            if nome_cor:
+                cor_nota = tuple(int(nome_cor[i:i + 2], 16) / 255.0 for i in (1, 3, 5)) + (1,)
+
+            velocidade = ponto.get("velocidade_m_s")
+            if velocidade is None:
+                velocidade_txt = "Não disponível"
+            else:
+                try:
+                    velocidade_kmh = max(0.0, float(velocidade)) * 3.6
+                    velocidade_txt = f"{velocidade_kmh:.1f} km/h"
+                except (TypeError, ValueError):
+                    velocidade_txt = "Não disponível"
+
+            precisao = ponto.get("precisao")
+            precisao_txt = (
+                f"±{self._formatar_numero_ponto(precisao, 1)} m"
+                if precisao is not None else "Não informada"
+            )
+            energia_txt = self._formatar_numero_ponto(ponto.get("energia"), 2)
+            horario_txt = self._formatar_horario_ponto(ponto.get("timestamp"))
+            fontes_velocidade = {
+                "sensor GPS": "Sensor GPS",
+                "calculada pelas coordenadas": "Calculada por GPS",
+                "nenhuma": "Não informada",
+            }
+            fonte_original = str(ponto.get("fonte_velocidade") or "Não informada")
+            fonte_velocidade = fontes_velocidade.get(fonte_original, fonte_original)
+            provedores = {"gps": "GPS", "network": "Rede"}
+            provedor_original = str(ponto.get("provedor") or "Não informado").lower()
+            provedor = provedores.get(provedor_original, provedor_original.upper())
+            confianca_txt = self._descricao_confianca_ponto(ponto.get("confianca_ajuste"))
+            metodo_txt = self._descricao_metodo_ajuste_ponto(ponto.get("metodo_ajuste"))
+            coordenada_txt = f"{float(ponto['lat']):.6f}, {float(ponto['lon']):.6f}"
+
+            conteudo = BoxLayout(
+                orientation="vertical",
+                padding=dp(12),
+                spacing=dp(7),
+            )
+            cabecalho = Label(
+                text=f"NOTA {nota}",
+                color=cor_nota,
+                bold=True,
+                font_size="21sp",
+                size_hint_y=None,
+                height=dp(34),
+            )
+            conteudo.add_widget(cabecalho)
+
+            linhas = [
+                ("Energia", energia_txt),
+                ("Horário", horario_txt),
+                ("Velocidade", velocidade_txt),
+                ("Fonte da velocidade", fonte_velocidade),
+                ("Precisão GPS", precisao_txt),
+                ("Confiança da posição", confianca_txt),
+                ("Provedor GPS", provedor),
+                ("Coordenada no mapa", coordenada_txt),
+                ("Ajuste da coordenada", metodo_txt),
+            ]
+            detalhes = GridLayout(
+                cols=1,
+                spacing=dp(3),
+                size_hint_y=None,
+                row_default_height=dp(33),
+                row_force_default=True,
+            )
+            detalhes.height = dp(len(linhas) * 33 + (len(linhas) - 1) * 3)
+            for rotulo, valor in linhas:
+                linha = BoxLayout(orientation="horizontal", spacing=dp(6))
+                label_rotulo = Label(
+                    text=rotulo,
+                    color=(0.62, 0.69, 0.78, 1),
+                    font_size="10sp",
+                    size_hint_x=0.40,
+                    halign="left",
+                    valign="middle",
+                )
+                label_rotulo.bind(size=lambda widget, size: setattr(widget, "text_size", size))
+                label_valor = Label(
+                    text=str(valor),
+                    color=(0.93, 0.95, 0.98, 1),
+                    font_size="10sp",
+                    size_hint_x=0.60,
+                    halign="right",
+                    valign="middle",
+                )
+                label_valor.bind(size=lambda widget, size: setattr(widget, "text_size", size))
+                linha.add_widget(label_rotulo)
+                linha.add_widget(label_valor)
+                detalhes.add_widget(linha)
+            conteudo.add_widget(detalhes)
+
+            fechar = Button(
+                text="FECHAR",
+                size_hint_y=None,
+                height=dp(43),
+                background_normal="",
+                background_color=(0.16, 0.43, 0.63, 1),
+            )
+            conteudo.add_widget(fechar)
+            popup = Popup(
+                title="Detalhes do ponto",
+                content=conteudo,
+                size_hint=(0.94, 0.82),
+                auto_dismiss=True,
+            )
+            fechar.bind(on_release=lambda *_: popup.dismiss())
+            popup.open()
+        except Exception as exc:
+            self.last_gps_error = f"Não foi possível abrir os detalhes do ponto: {exc}"
+
+    def _adicionar_ponto_mapa_resolvido(self, ponto_resolvido):
+        """Guarda a posição original e a posição usada para desenhar o marcador."""
+        try:
+            lat = float(ponto_resolvido["adjusted_lat"])
+            lon = float(ponto_resolvido["adjusted_lon"])
+            nota = int(ponto_resolvido.get("nota", 0))
+            timestamp = float(ponto_resolvido["timestamp"])
+            key = round(timestamp, 3)
+            ajuste = {
+                "lat": lat,
+                "lon": lon,
+                "metodo": ponto_resolvido.get("adjustment_method", "gps_original"),
+                "confianca": ponto_resolvido.get("adjustment_confidence", "baixa"),
+            }
+            self._gps_ajustes_por_timestamp[key] = ajuste
+
+            # A nota zero participa da trajetória como âncora, mas não cria marcador.
+            if nota == 0:
+                return
+
+            if self._ultima_coord_mapa is not None:
+                distancia = self._distancia_m(
+                    self._ultima_coord_mapa[0], self._ultima_coord_mapa[1], lat, lon
+                )
+                if distancia < self.DISTANCIA_MINIMA_PONTO_M:
+                    return
+
+            ponto = {
+                "lat": lat,
+                "lon": lon,
+                "lat_original": float(ponto_resolvido["lat"]),
+                "lon_original": float(ponto_resolvido["lon"]),
+                "nota": nota,
+                "energia": ponto_resolvido.get("energia"),
+                "velocidade_m_s": ponto_resolvido.get("velocidade_m_s"),
+                "fonte_velocidade": ponto_resolvido.get("fonte_velocidade", "desconhecida"),
+                "precisao": ponto_resolvido.get("accuracy"),
+                "provedor": ponto_resolvido.get("provider", "desconhecido"),
+                "timestamp": timestamp,
+                "metodo_ajuste": ajuste["metodo"],
+                "confianca_ajuste": ajuste["confianca"],
+            }
+            self.pontos_mapa.append(ponto)
+            self._ultima_coord_mapa = (lat, lon)
+
+            if len(self.pontos_mapa) > self.MAX_PONTOS_MAPA:
+                self.pontos_mapa.pop(0)
+                if self._map_view is not None and self._map_markers:
+                    antigo = self._map_markers.pop(0)
+                    try:
+                        self._map_view.remove_marker(antigo)
+                    except Exception:
+                        pass
+
+            if self._map_view is not None:
+                try:
+                    self._criar_marcador(lat, lon, nota, ponto=ponto)
+                except Exception as exc:
+                    self.ids.lbl_registro.text = f"Ponto salvo; falha ao desenhar no mapa: {exc}"
+        except Exception as exc:
+            self.last_gps_error = f"Erro ao corrigir ponto do mapa: {exc}"
+
     def _registrar_ponto_classificado(self, nota):
-        """Associa uma classificação à posição GPS mais recente, sem duplicá-la."""
+        """Processa cada fixação GPS uma vez, sem descartar baixa precisão."""
         if nota is None or self.gps_lat is None or self.gps_lon is None:
             return
-
         try:
             lat = float(self.gps_lat)
             lon = float(self.gps_lon)
-        except (TypeError, ValueError):
-            return
-
-        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
-            return
-
-        gps_ts = self.gps_timestamp
-        if gps_ts is None:
-            return
-        try:
-            gps_age = max(0.0, time.time() - float(gps_ts))
-        except Exception:
-            return
-        if gps_age > self.GPS_IDADE_MAX_MAPA_S:
-            return
-
-        # O GPS pode atualizar a uma frequência menor que o acelerômetro.
-        # Uma posição só pode gerar um marcador uma vez.
-        gps_key = round(float(gps_ts), 3)
-        if gps_key == self._ultimo_gps_processado_mapa:
-            return
-        self._ultimo_gps_processado_mapa = gps_key
-
-        # Nota zero é registrada no CSV, mas deliberadamente não vira marcador.
-        if int(nota) == 0:
-            return
-
-        if self._ultima_coord_mapa is not None:
-            distancia = self._distancia_m(
-                self._ultima_coord_mapa[0], self._ultima_coord_mapa[1], lat, lon
-            )
-            if distancia < self.DISTANCIA_MINIMA_PONTO_M:
+            if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
                 return
+            gps_ts = self.gps_timestamp
+            if gps_ts is None:
+                return
+            gps_age = max(0.0, time.time() - float(gps_ts))
+            if gps_age > self.GPS_IDADE_MAX_MAPA_S:
+                return
+            gps_key = round(float(gps_ts), 3)
+            if gps_key == self._ultimo_gps_processado_mapa:
+                return
+            self._ultimo_gps_processado_mapa = gps_key
 
-        ponto = {
-            "lat": lat,
-            "lon": lon,
-            "nota": int(nota),
-            "energia": self.ultima_energia,
-            "precisao": self.gps_accuracy,
-            "timestamp": float(gps_ts),
-        }
-        self.pontos_mapa.append(ponto)
-        self._ultima_coord_mapa = (lat, lon)
+            fix = {
+                "lat": lat,
+                "lon": lon,
+                "accuracy": self.gps_accuracy,
+                "provider": self.gps_provider,
+                "timestamp": float(gps_ts),
+                "nota": int(nota),
+                "energia": self.ultima_energia,
+                "velocidade_m_s": self.gps_speed,
+                "fonte_velocidade": self.gps_speed_source,
+            }
+            if self._gps_corrector is None:
+                resultado = [{
+                    **fix,
+                    "adjusted_lat": lat,
+                    "adjusted_lon": lon,
+                    "adjustment_method": "gps_original_sem_corretor",
+                    "adjustment_confidence": "nao_avaliada",
+                }]
+            else:
+                resultado = self._gps_corrector.add_fix(fix)
+            for ponto_resolvido in resultado:
+                self._adicionar_ponto_mapa_resolvido(ponto_resolvido)
+        except Exception as exc:
+            self.last_gps_error = f"Erro ao registrar ponto: {exc}"
 
-        if len(self.pontos_mapa) > self.MAX_PONTOS_MAPA:
-            self.pontos_mapa.pop(0)
-            if self._map_view is not None and self._map_markers:
-                antigo = self._map_markers.pop(0)
-                try:
-                    self._map_view.remove_marker(antigo)
-                except Exception:
-                    pass
+    def _finalizar_pontos_gps_pendentes(self):
+        """Não deixa posições de baixa precisão pendentes ao finalizar a coleta."""
+        try:
+            if self._gps_corrector is not None:
+                for ponto_resolvido in self._gps_corrector.finalize():
+                    self._adicionar_ponto_mapa_resolvido(ponto_resolvido)
+        except Exception as exc:
+            self.last_gps_error = f"Erro ao finalizar correção GPS: {exc}"
 
-        if self._map_view is not None:
+    def _atualizar_csv_com_ajustes_gps(self):
+        """Acrescenta ao CSV as coordenadas que foram usadas nos marcadores."""
+        caminho = self.caminho_temporario
+        if not caminho or not os.path.isfile(caminho):
+            return
+        temporario = caminho + ".ajuste.tmp"
+        novas_colunas = [
+            "gps_timestamp_fix_epoch_s",
+            "gps_provedor",
+            "gps_latitude_mapa",
+            "gps_longitude_mapa",
+            "gps_metodo_ajuste_mapa",
+            "gps_confianca_ajuste_mapa",
+        ]
+        try:
+            with open(caminho, "r", newline="", encoding="utf-8") as origem:
+                leitor = csv.DictReader(origem)
+                campos = list(leitor.fieldnames or [])
+                for coluna in novas_colunas:
+                    if coluna not in campos:
+                        campos.append(coluna)
+                with open(temporario, "w", newline="", encoding="utf-8") as destino:
+                    escritor = csv.DictWriter(destino, fieldnames=campos)
+                    escritor.writeheader()
+                    for linha in leitor:
+                        if "gps_timestamp_fix_epoch_s" in linha and linha.get("gps_timestamp_fix_epoch_s"):
+                            try:
+                                key = round(float(linha["gps_timestamp_fix_epoch_s"]), 3)
+                            except (TypeError, ValueError):
+                                key = None
+                        else:
+                            key = None
+                        ajuste = self._gps_ajustes_por_timestamp.get(key) if key is not None else None
+                        if ajuste:
+                            linha["gps_latitude_mapa"] = f"{ajuste['lat']:.8f}"
+                            linha["gps_longitude_mapa"] = f"{ajuste['lon']:.8f}"
+                            linha["gps_metodo_ajuste_mapa"] = ajuste["metodo"]
+                            linha["gps_confianca_ajuste_mapa"] = ajuste["confianca"]
+                        else:
+                            linha["gps_latitude_mapa"] = linha.get("gps_latitude", "")
+                            linha["gps_longitude_mapa"] = linha.get("gps_longitude", "")
+                            linha["gps_metodo_ajuste_mapa"] = "sem_correcao_aplicada"
+                            linha["gps_confianca_ajuste_mapa"] = "nao_avaliada"
+                        escritor.writerow(linha)
+            os.replace(temporario, caminho)
+        except Exception as exc:
             try:
-                self._criar_marcador(lat, lon, nota)
-            except Exception as exc:
-                self.ids.lbl_registro.text = f"Ponto salvo; falha ao desenhar no mapa: {exc}"
+                if os.path.exists(temporario):
+                    os.remove(temporario)
+            except Exception:
+                pass
+            self.last_gps_error = f"Não foi possível acrescentar ajustes ao CSV: {exc}"
 
     def abrir_mapa(self):
         if not MAPVIEW_OK:
@@ -779,8 +1210,12 @@ class AccelerometerScreen(BoxLayout):
 
         layout = BoxLayout(orientation="vertical", spacing=dp(4), padding=dp(6))
         topo = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
+        pontos_estimados = sum(
+            1 for ponto in self.pontos_mapa
+            if ponto.get("metodo_ajuste") == "interpolacao_entre_fixes_confiaveis"
+        )
         resumo = Label(
-            text=f"Pontos classificados: {len(self.pontos_mapa)}",
+            text=f"Pontos: {len(self.pontos_mapa)} | Estimados: {pontos_estimados}",
             halign="left", valign="middle"
         )
         resumo.bind(size=lambda w, s: setattr(w, "text_size", s))
@@ -809,10 +1244,11 @@ class AccelerometerScreen(BoxLayout):
             text=(
                 "1 Amarelo-claro   2 Amarelo-escuro   3 Laranja   "
                 "4 Vermelho   5 Roxo\n"
-                "Nota 0: sem marcador  |  © OpenStreetMap contributors"
+                "Nota 0: sem marcador  |  GPS impreciso: posição estimada pela trajetória\n"
+                "© OpenStreetMap contributors"
             ),
             size_hint_y=None,
-            height=dp(42),
+            height=dp(54),
             font_size="10sp",
             halign="center",
             valign="middle",
@@ -835,7 +1271,7 @@ class AccelerometerScreen(BoxLayout):
         # Reconstroi os pontos da coleta atual. Não existe linha ligando marcadores.
         for ponto in self.pontos_mapa:
             try:
-                self._criar_marcador(ponto["lat"], ponto["lon"], ponto["nota"])
+                self._criar_marcador(ponto["lat"], ponto["lon"], ponto["nota"], ponto=ponto)
             except Exception:
                 pass
 
@@ -932,6 +1368,12 @@ class AccelerometerScreen(BoxLayout):
                 "" if gps_age is None else f"{gps_age:.3f}",
                 self.gps_source,
                 self.gps_speed_source,
+                "" if self.gps_timestamp is None else f"{self.gps_timestamp:.3f}",
+                self.gps_provider,
+                "",
+                "",
+                "pendente_ou_nao_processado",
+                "",
             ]
 
             self.writer_coleta.writerow(linha)
@@ -1009,6 +1451,12 @@ class AccelerometerScreen(BoxLayout):
                 "gps_idade_s",
                 "gps_fonte_localizacao",
                 "gps_fonte_velocidade",
+                "gps_timestamp_fix_epoch_s",
+                "gps_provedor",
+                "gps_latitude_mapa",
+                "gps_longitude_mapa",
+                "gps_metodo_ajuste_mapa",
+                "gps_confianca_ajuste_mapa",
             ]
 
             self.arquivo_coleta = open(
@@ -1022,7 +1470,7 @@ class AccelerometerScreen(BoxLayout):
             self.coleta_pendente_exportacao = True
 
             self.gravando = True
-            self.ids.btn_gravar.text = "PARAR COLETA"
+            self._atualizar_botoes_coleta()
             self.ids.lbl_registro.text = (
                 "Coleta iniciada. Energia e nota estão sendo calculadas no celular em tempo real."
             )
@@ -1038,6 +1486,7 @@ class AccelerometerScreen(BoxLayout):
                     pass
             self.arquivo_coleta = None
             self.ids.lbl_registro.text = f"Erro ao iniciar coleta: {exc}"
+            self._atualizar_botoes_coleta()
 
     def _salvar_arquivo_na_pasta_downloads(self, caminho_origem):
         if not caminho_origem or not os.path.isfile(caminho_origem):
@@ -1104,11 +1553,13 @@ class AccelerometerScreen(BoxLayout):
     def parar_gravacao(self):
         self.gravando = False
         try:
+            self._finalizar_pontos_gps_pendentes()
             if self.arquivo_coleta is not None:
                 self.arquivo_coleta.flush()
                 self.arquivo_coleta.close()
             self.arquivo_coleta = None
             self.writer_coleta = None
+            self._atualizar_csv_com_ajustes_gps()
             self.ids.lbl_registro.text = (
                 f"Coleta finalizada: {self.total_amostras} amostras. "
                 "Toque em SALVAR CSV para exportar."
@@ -1117,7 +1568,7 @@ class AccelerometerScreen(BoxLayout):
         except Exception as exc:
             self.ids.lbl_registro.text = f"Erro ao finalizar coleta: {exc}"
         finally:
-            self.ids.btn_gravar.text = "INICIAR COLETA"
+            self._atualizar_botoes_coleta()
 
     def alternar_gravacao(self):
         if self.gravando:
@@ -1143,11 +1594,13 @@ class AccelerometerScreen(BoxLayout):
         try:
             if self.gravando:
                 self.gravando = False
+            self._finalizar_pontos_gps_pendentes()
             if self.arquivo_coleta is not None:
                 self.arquivo_coleta.flush()
                 self.arquivo_coleta.close()
             self.arquivo_coleta = None
             self.writer_coleta = None
+            self._atualizar_csv_com_ajustes_gps()
         except Exception:
             pass
         try:

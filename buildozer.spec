@@ -4,7 +4,7 @@ package.name = teste_acelerometro
 package.domain = org.tcc
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas
-version = 2.6.1
+version = 2.6.6
 
 requirements = python3==3.11.9,hostpython3==3.11.9,kivy==2.3.1,plyer,pyjnius,kivy_garden.mapview,requests,openssl,certifi
 

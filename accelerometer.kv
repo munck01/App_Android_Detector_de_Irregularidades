@@ -3,7 +3,7 @@
 <AccelerometerScreen>:
     orientation: 'vertical'
     padding: dp(14), dp(12)
-    spacing: dp(8)
+    spacing: dp(9)
 
     canvas.before:
         Color:
@@ -12,104 +12,103 @@
             pos: self.pos
             size: self.size
 
-    Label:
-        text: "CLASSIFICAÇÃO DO PAVIMENTO — TCC"
-        font_size: '19sp'
-        bold: True
+    BoxLayout:
+        orientation: 'vertical'
         size_hint_y: None
-        height: dp(34)
-        color: 0.35, 0.78, 1, 1
-
-    Label:
-        text: "Acelerômetro + GPS | processamento em tempo real"
-        font_size: '11sp'
-        size_hint_y: None
-        height: dp(18)
-        color: 0.55, 0.62, 0.70, 1
+        height: dp(54)
+        spacing: dp(2)
+        Label:
+            text: "QUALIDADE DO PAVIMENTO"
+            font_size: '20sp'
+            bold: True
+            color: 0.42, 0.78, 1, 1
+        Label:
+            text: "Acelerômetro + GPS  |  processamento em tempo real"
+            font_size: '11sp'
+            color: 0.62, 0.70, 0.80, 1
 
     BoxLayout:
         orientation: 'vertical'
-        padding: dp(10)
-        spacing: dp(4)
-        size_hint_y: 0.40
+        padding: dp(12)
+        spacing: dp(5)
+        size_hint_y: 0.43
         canvas.before:
             Color:
-                rgba: 0.08, 0.105, 0.15, 1
+                rgba: 0.085, 0.115, 0.165, 1
             RoundedRectangle:
                 pos: self.pos
                 size: self.size
-                radius: [dp(14),]
+                radius: [dp(18),]
 
         Label:
             id: lbl_origem
             text: "Status: inicializando..."
             font_size: '12sp'
-            color: 0.65, 0.78, 0.88, 1
+            color: 0.68, 0.82, 0.94, 1
             size_hint_y: None
-            height: dp(20)
+            height: dp(22)
+
+        Label:
+            id: lbl_classificacao
+            text: "Nota: --"
+            font_size: '42sp'
+            bold: True
+            color: 1, 1, 1, 1
+            size_hint_y: 0.43
+
+        Label:
+            id: lbl_energia
+            text: "Energia: aguardando coleta"
+            font_size: '18sp'
+            bold: True
+            color: 1, 0.83, 0.35, 1
+            size_hint_y: None
+            height: dp(30)
+
+        Label:
+            id: lbl_magnitude
+            text: "Magnitude: -- m/s²"
+            font_size: '14sp'
+            bold: True
+            color: 0.55, 0.90, 0.65, 1
+            size_hint_y: None
+            height: dp(24)
 
         Label:
             id: lbl_acel_status
             text: "Acelerômetro: aguardando dados"
             font_size: '11sp'
-            color: 0.35, 0.95, 0.65, 1
+            color: 0.55, 0.95, 0.70, 1
             size_hint_y: None
-            height: dp(18)
+            height: dp(20)
 
         Label:
             id: lbl_dados
-            text: "Eixo X: -- m/s²\nEixo Y: -- m/s²\nEixo Z: -- m/s²"
-            font_size: '14sp'
-            halign: 'left'
+            text: "Eixo X: -- m/s²     Eixo Y: -- m/s²\nEixo Z: -- m/s²"
+            font_size: '12sp'
+            color: 0.80, 0.85, 0.91, 1
+            halign: 'center'
             valign: 'middle'
             text_size: self.width, self.height
-            color: 1, 1, 1, 1
-
-        Label:
-            id: lbl_magnitude
-            text: "Magnitude: -- m/s²"
-            font_size: '15sp'
-            bold: True
-            color: 0.45, 0.88, 0.52, 1
-            size_hint_y: None
-            height: dp(24)
-
-        Label:
-            id: lbl_energia
-            text: "Energia: aguardando coleta"
-            font_size: '14sp'
-            bold: True
-            color: 1, 0.83, 0.35, 1
-            size_hint_y: None
-            height: dp(23)
-
-        Label:
-            id: lbl_classificacao
-            text: "Nota: --"
-            font_size: '14sp'
-            bold: True
-            color: 1, 1, 1, 1
-            size_hint_y: None
-            height: dp(23)
 
     BoxLayout:
         orientation: 'vertical'
         padding: dp(9)
-        spacing: dp(2)
-        size_hint_y: 0.25
+        spacing: dp(3)
+        size_hint_y: 0.23
         canvas.before:
             Color:
                 rgba: 0.065, 0.085, 0.12, 1
             RoundedRectangle:
                 pos: self.pos
                 size: self.size
-                radius: [dp(14),]
+                radius: [dp(15),]
 
         Label:
-            text: "DADOS DO GPS"
-            font_size: '13sp'
+            text: "LOCALIZAÇÃO GPS"
+            font_size: '12sp'
             bold: True
-            color: 0.35, 0.85, 1, 1
+            color: 0.42, 0.82, 1, 1
             size_hint_y: None
             height: dp(20)
 
@@ -117,65 +116,81 @@
             id: lbl_gps
             text: "GPS: inicializando..."
             font_size: '11sp'
-            color: 0.88, 0.94, 1, 1
+            color: 0.90, 0.94, 1, 1
             halign: 'left'
             valign: 'middle'
             text_size: self.width, self.height
+            size_hint_y: None
+            height: dp(22)
 
         Label:
             id: lbl_gps_detalhes
-            text: "Fonte: --\nLatitude: --\nLongitude: --\nVelocidade: --\nPrecisão: -- m"
-            font_size: '9sp'
-            color: 0.68, 0.74, 0.82, 1
+            text: "Fonte: --\nLatitude: --  |  Longitude: --\nVelocidade: --  |  Precisão: -- m"
+            font_size: '10sp'
+            color: 0.68, 0.76, 0.86, 1
             halign: 'left'
-            valign: 'top'
+            valign: 'middle'
             text_size: self.width, self.height
 
     Button:
         id: btn_gravar
         text: "INICIAR COLETA"
-        font_size: '16sp'
+        font_size: '17sp'
         bold: True
         size_hint_y: None
-        height: dp(48)
+        height: dp(58)
         background_normal: ''
-        background_color: 0.10, 0.45, 0.72, 1
+        background_down: ''
+        background_color: (0.10, 0.48, 0.72, 1) if not root.gravando else (0.72, 0.25, 0.22, 1)
         on_release: root.alternar_gravacao()
 
     BoxLayout:
         size_hint_y: None
-        height: dp(42)
-        spacing: dp(8)
-
+        height: dp(50)
+        spacing: dp(9)
         Button:
+            id: btn_salvar
             text: "SALVAR CSV"
-            font_size: '12sp'
+            font_size: '13sp'
+            bold: True
             background_normal: ''
-            background_color: 0.18, 0.52, 0.38, 1
+            background_color: 0.16, 0.52, 0.36, 1
             on_release: root.salvar_csvs_sob_demanda()
-
         Button:
-            text: "VER MAPA"
-            font_size: '12sp'
+            id: btn_descartar
+            text: "DESCARTAR"
+            font_size: '13sp'
+            bold: True
             background_normal: ''
-            background_color: 0.45, 0.28, 0.62, 1
-            on_release: root.abrir_mapa()
+            background_color: 0.66, 0.22, 0.22, 1
+            on_release: root.confirmar_descarte_coleta()
+
+    Button:
+        id: btn_mapa
+        text: "VER MAPA"
+        font_size: '13sp'
+        bold: True
+        size_hint_y: None
+        height: dp(43)
+        background_normal: ''
+        background_color: 0.39, 0.27, 0.57, 1
+        on_release: root.abrir_mapa()
 
     ScrollView:
-        size_hint_y: 0.07
+        size_hint_y: 0.10
         do_scroll_x: False
-        bar_width: dp(4)
+        bar_width: dp(3)
         Label:
             id: lbl_registro
             text: "Nenhuma coleta em andamento."
             font_size: '10sp'
-            color: 0.72, 0.76, 0.82, 1
+            color: 0.78, 0.82, 0.88, 1
             size_hint_y: None
             text_size: self.width - dp(8), None
-            halign: 'left'
-            valign: 'top'
+            halign: 'center'
+            valign: 'middle'
             padding: dp(4), dp(4)
-            height: max(dp(28), self.texture_size[1] + dp(8))
+            height: max(dp(30), self.texture_size[1] + dp(8))
 
     Label:
         id: lbl_caminho
@@ -185,4 +200,4 @@
         text_size: self.width, None
         halign: 'center'
         size_hint_y: None
-        height: dp(18)
+        height: dp(16)
