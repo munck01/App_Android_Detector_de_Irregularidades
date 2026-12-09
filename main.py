@@ -55,9 +55,9 @@ class AccelerometerScreen(BoxLayout):
     GPS_IDADE_MAX_MAPA_S = 5.0
     DISTANCIA_MINIMA_PONTO_M = 2.0
     GPS_PREFERENCIA_GPS_ACURACIA_M = 10.0
-    MAX_PONTOS_MAPA = 1500
-    LOTE_MARCADORES_MAPA = 25
-    INTERVALO_LOTE_MAPA_S = 0.02
+    MAX_PONTOS_MAPA = 800
+    LOTE_MARCADORES_MAPA = 10
+    INTERVALO_LOTE_MAPA_S = 0.08
     CODIGO_SELECAO_CSV = 2678
 
     CORES_NOTAS = {
@@ -109,6 +109,9 @@ class AccelerometerScreen(BoxLayout):
         self.pontos_mapa = []
         self._map_popup = None
         self._map_view = None
+        # ModalView/Popup do Kivy 2.3.1 não expõe "is_open"; controlamos
+        # explicitamente o estado usando os eventos open/dismiss do próprio popup.
+        self._map_is_open = False
         self._map_markers = []
         # O popup/mapa e os marcadores permanecem em memória ao fechar a janela.
         # Assim, reabrir o mesmo conjunto não exige reconstruir os widgets.
@@ -117,6 +120,7 @@ class AccelerometerScreen(BoxLayout):
         self._map_build_queue = []
         self._map_build_index = 0
         self._map_build_event = None
+        self._map_generation = 0
         self._map_summary_label = None
         self._map_current_title = "Mapa de irregularidade do pavimento"
         self._pontos_csv_importado = []
@@ -147,7 +151,8 @@ class AccelerometerScreen(BoxLayout):
         self.gps_alt = None
         self.gps_speed = None
         self.gps_accuracy = None
-        self.gps_timestamp = None
+        self.gps_timestamp = None  # Horário Unix para exibição e CSV
+        self.gps_fix_monotonic = None  # Instante da fixação convertido para time.monotonic()
         self.gps_source = "nenhuma"
         self.gps_provider = "desconhecido"
         self.gps_speed_source = "nenhuma"
@@ -159,6 +164,12 @@ class AccelerometerScreen(BoxLayout):
         self.last_gps_error = ""
         self._location_manager = None
         self._gps_listener = None
+        self._gps_listener_registered = False
+        self._gps_listener_providers = set()
+        self._gps_starting = False
+        self._gps_shutting_down = False
+        self._gps_callback_generation = 0
+        self._last_elapsed_ns_by_provider = {}
         self.last_csv_uri = None
         self._gps_poll_event = None
         self._last_android_location_ms = None  # compatibilidade com versões anteriores
@@ -402,12 +413,90 @@ class AccelerometerScreen(BoxLayout):
         except Exception as e:
             self.ids.lbl_gps.text = f"GPS: erro ao abrir configurações ({e})"
 
-    def _iniciar_gps_apos_permissao(self):
-        if platform != "android":
+    def _gps_callback_aceito(self, generation):
+        return (
+            not self._gps_shutting_down
+            and generation == self._gps_callback_generation
+        )
+
+    def _parar_gps(self, final=False):
+        """Desregistra o listener antigo antes de qualquer reinicialização."""
+        self._gps_callback_generation += 1
+        self._gps_shutting_down = bool(final)
+        self.gps_ativo = False
+
+        if self._gps_poll_event is not None:
+            try:
+                self._gps_poll_event.cancel()
+            except Exception:
+                pass
+            self._gps_poll_event = None
+
+        manager = self._location_manager
+        listener = self._gps_listener
+        # Limpa o estado antes de chamar a API Java, evitando reentrada duplicada.
+        self._gps_listener_registered = False
+        self._gps_listener_providers = set()
+        if manager is not None and listener is not None:
+            try:
+                manager.removeUpdates(listener)
+            except Exception as exc:
+                self.last_gps_error = f"Não foi possível remover o listener GPS: {exc}"
+
+        # Mantém a referência Python ao listener até o processo terminar.
+        # Isso evita liberar o proxy enquanto o Android ainda pode estar
+        # concluindo um callback que já estava enfileirado.
+
+    def _gps_provedor_habilitado(self, provider, generation):
+        if not self._gps_callback_aceito(generation):
+            return
+        if self._location_manager is None or self._gps_listener is None:
+            self._iniciar_gps_apos_permissao()
             return
         try:
+            from jnius import autoclass
+            Looper = autoclass("android.os.Looper")
+            provider = str(provider).lower()
+            if provider not in self._gps_listener_providers:
+                self._location_manager.requestLocationUpdates(
+                    provider, 1000, 0.0, self._gps_listener, Looper.getMainLooper()
+                )
+                self._gps_listener_providers.add(provider)
+            self._gps_listener_registered = bool(self._gps_listener_providers)
+            self.gps_ativo = self._gps_listener_registered
+            if self.gps_ativo and self._gps_poll_event is None:
+                self._gps_poll_event = Clock.schedule_interval(
+                    self._atualizar_gps_periodicamente, 1.0
+                )
+        except Exception as exc:
+            self.last_gps_error = f"Erro ao reativar provedor GPS: {exc}"
+
+    def _gps_provedor_desabilitado(self, provider, generation):
+        if not self._gps_callback_aceito(generation):
+            return
+        provider = str(provider).lower()
+        self._gps_listener_providers.discard(provider)
+        self._gps_listener_registered = bool(self._gps_listener_providers)
+        self.gps_ativo = self._gps_listener_registered
+        if not self.gps_ativo and self._gps_poll_event is not None:
+            try:
+                self._gps_poll_event.cancel()
+            except Exception:
+                pass
+            self._gps_poll_event = None
+        if not self.gps_ativo:
+            self._atualizar_status_gps_desligado()
+
+    def _iniciar_gps_apos_permissao(self):
+        if platform != "android" or self._gps_shutting_down or self._gps_starting:
+            return
+        if self.gps_ativo and self._gps_listener_registered and self._location_manager is not None:
+            return
+
+        self._gps_starting = True
+        try:
             if not self._localizacao_ativa():
-                self.gps_ativo = False
+                self._parar_gps(final=False)
                 self.ids.lbl_gps.text = "GPS: localização do celular está desligada."
                 Clock.schedule_once(lambda dt: self._abrir_configuracoes_localizacao(), 0.4)
                 return
@@ -416,105 +505,189 @@ class AccelerometerScreen(BoxLayout):
             LocationManager = autoclass("android.location.LocationManager")
             Context = autoclass("android.content.Context")
             Looper = autoclass("android.os.Looper")
-
-            class LocationListener(PythonJavaClass):
-                __javainterfaces__ = ["android/location/LocationListener"]
-
-                def __init__(self, owner):
-                    super().__init__()
-                    self.owner = owner
-
-                @java_method("(Landroid/location/Location;)V")
-                def onLocationChanged(self, location):
-                    self.owner._receber_localizacao_android(location)
-
-                # Android 12 (API 31) ou superior também pode entregar várias
-                # posições em um único callback. O nome Java é o mesmo, mas
-                # a assinatura List<Location> é diferente da assinatura acima.
-                @java_method("(Ljava/util/List;)V", name="onLocationChanged")
-                def onLocationChangedBatch(self, locations):
-                    try:
-                        if locations is None:
-                            return
-                        # O Android garante a ordem cronológica do lote
-                        # (da posição mais antiga para a mais recente).
-                        for index in range(int(locations.size())):
-                            location = locations.get(index)
-                            if location is not None:
-                                self.owner._receber_localizacao_android(location)
-                    except Exception as exc:
-                        self.owner.last_gps_error = f"Erro no lote de localizações: {exc}"
-
-                @java_method("(Ljava/lang/String;)V")
-                def onProviderEnabled(self, provider):
-                    Clock.schedule_once(lambda dt: self.owner._iniciar_gps_apos_permissao(), 0)
-
-                @java_method("(Ljava/lang/String;)V")
-                def onProviderDisabled(self, provider):
-                    self.owner.gps_ativo = False
-                    Clock.schedule_once(lambda dt: self.owner._atualizar_status_gps_desligado(), 0)
-
-                @java_method("(Ljava/lang/String;ILandroid/os/Bundle;)V")
-                def onStatusChanged(self, provider, status, extras):
-                    pass
-
-            self._gps_listener = LocationListener(self)
             activity = autoclass("org.kivy.android.PythonActivity").mActivity
-            self._location_manager = activity.getSystemService(Context.LOCATION_SERVICE)
+            manager = activity.getSystemService(Context.LOCATION_SERVICE)
 
-            # Evita listeners duplicados quando o app volta das configurações.
-            try:
-                self._location_manager.removeUpdates(self._gps_listener)
-            except Exception:
-                pass
+            # Caso exista uma inscrição anterior, ela é removida usando a
+            # referência anterior antes de registrar novamente.
+            if self._gps_listener is not None and self._location_manager is not None:
+                self._parar_gps(final=False)
 
-            if self._gps_poll_event is not None:
-                try:
-                    self._gps_poll_event.cancel()
-                except Exception:
-                    pass
-                self._gps_poll_event = None
+            if self._gps_listener is None:
+                class LocationListener(PythonJavaClass):
+                    __javainterfaces__ = ["android/location/LocationListener"]
+
+                    def __init__(self, owner):
+                        super().__init__()
+                        self.owner = owner
+                        self.generation = owner._gps_callback_generation
+
+                    def _agendar_localizacao(self, location):
+                        owner = self.owner
+                        if owner._gps_shutting_down:
+                            return
+                        try:
+                            dados = owner._extrair_dados_localizacao(location)
+                            if dados is None:
+                                return
+                            generation = self.generation
+                            Clock.schedule_once(
+                                lambda dt, item=dados, gen=generation: (
+                                    owner._receber_localizacao_android(item)
+                                    if owner._gps_callback_aceito(gen) else None
+                                ),
+                                0,
+                            )
+                        except Exception as exc:
+                            owner.last_gps_error = f"Erro no callback GPS: {exc}"
+
+                    @java_method("(Landroid/location/Location;)V")
+                    def onLocationChanged(self, location):
+                        self._agendar_localizacao(location)
+
+                    @java_method("(Ljava/util/List;)V", name="onLocationChanged")
+                    def onLocationChangedBatch(self, locations):
+                        try:
+                            if locations is None:
+                                return
+                            for index in range(int(locations.size())):
+                                location = locations.get(index)
+                                if location is not None:
+                                    self._agendar_localizacao(location)
+                        except Exception as exc:
+                            self.owner.last_gps_error = f"Erro no lote de localizações: {exc}"
+
+                    @java_method("(Ljava/lang/String;)V")
+                    def onProviderEnabled(self, provider):
+                        generation = self.generation
+                        Clock.schedule_once(
+                            lambda dt, p=str(provider), gen=generation:
+                                self.owner._gps_provedor_habilitado(p, gen),
+                            0,
+                        )
+
+                    @java_method("(Ljava/lang/String;)V")
+                    def onProviderDisabled(self, provider):
+                        generation = self.generation
+                        Clock.schedule_once(
+                            lambda dt, p=str(provider), gen=generation:
+                                self.owner._gps_provedor_desabilitado(p, gen),
+                            0,
+                        )
+
+                    @java_method("(Ljava/lang/String;ILandroid/os/Bundle;)V")
+                    def onStatusChanged(self, provider, status, extras):
+                        pass
+
+                self._gps_listener = LocationListener(self)
+
+            self._location_manager = manager
+            self._gps_callback_generation += 1
+            self._gps_listener.generation = self._gps_callback_generation
+            self._gps_shutting_down = False
 
             providers = []
             for provider in (LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER):
                 try:
-                    if self._location_manager.isProviderEnabled(provider):
-                        self._location_manager.requestLocationUpdates(
+                    if manager.isProviderEnabled(provider):
+                        manager.requestLocationUpdates(
                             provider, 1000, 0.0, self._gps_listener, Looper.getMainLooper()
                         )
-                        providers.append(provider)
-                except Exception:
-                    pass
+                        providers.append(str(provider).lower())
+                except Exception as exc:
+                    self.last_gps_error = f"Falha ao registrar {provider}: {exc}"
 
-            # Guarda as últimas localizações conhecidas separadamente por provedor.
-            # A seleção não é feita apenas pelo timestamp mais recente.
+            self._gps_listener_providers = set(providers)
+            self._gps_listener_registered = bool(providers)
+            self.gps_ativo = bool(providers)
+
+            # Últimas posições conhecidas são convertidas para dados primitivos
+            # antes de entrar no fluxo normal, sem manter proxies Java no estado.
             for provider in (LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER):
                 try:
-                    loc = self._location_manager.getLastKnownLocation(provider)
+                    loc = manager.getLastKnownLocation(provider)
                     if loc is not None:
-                        self._receber_localizacao_android(loc)
+                        dados = self._extrair_dados_localizacao(loc)
+                        if dados is not None:
+                            self._receber_localizacao_android(dados)
                 except Exception:
                     pass
 
             if providers:
-                self.gps_ativo = True
                 self.ids.lbl_gps.text = "GPS: aguardando posição..."
-
-                # Alguns aparelhos/versões do Android podem entregar o primeiro
-                # callback e depois atrasar os próximos. O polling abaixo consulta
-                # a última posição conhecida continuamente, funcionando como
-                # complemento ao LocationListener.
+                if self._gps_poll_event is not None:
+                    try:
+                        self._gps_poll_event.cancel()
+                    except Exception:
+                        pass
                 self._gps_poll_event = Clock.schedule_interval(
                     self._atualizar_gps_periodicamente, 1.0
                 )
             else:
-                self.gps_ativo = False
                 self.ids.lbl_gps.text = "GPS: nenhum provedor disponível."
 
-
-        except Exception as e:
+        except Exception as exc:
             self.gps_ativo = False
-            self.ids.lbl_gps.text = f"GPS: erro ao iniciar ({e})"
+            self.ids.lbl_gps.text = f"GPS: erro ao iniciar ({exc})"
+        finally:
+            self._gps_starting = False
+
+    def _extrair_dados_localizacao(self, location):
+        """Extrai valores simples do objeto Java; não o retém entre callbacks."""
+        try:
+            provider = str(location.getProvider() or "desconhecido").lower()
+        except Exception:
+            provider = "desconhecido"
+        if provider not in ("gps", "network"):
+            provider = "gps" if provider in ("fused", "passive") else provider
+
+        try:
+            location_ms = int(location.getTime())
+        except Exception:
+            location_ms = 0
+        try:
+            timestamp = location_ms / 1000.0 if location_ms > 0 else time.time()
+            lat = float(location.getLatitude())
+            lon = float(location.getLongitude())
+            if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                return None
+            alt = float(location.getAltitude()) if location.hasAltitude() else None
+            accuracy = float(location.getAccuracy()) if location.hasAccuracy() else None
+            speed = max(0.0, float(location.getSpeed())) if location.hasSpeed() else None
+        except Exception:
+            return None
+
+        elapsed_fix_ns = 0
+        elapsed_now_ns = 0
+        try:
+            elapsed_fix_ns = int(location.getElapsedRealtimeNanos())
+            from jnius import autoclass
+            elapsed_now_ns = int(autoclass("android.os.SystemClock").elapsedRealtimeNanos())
+        except Exception:
+            pass
+
+        age_s = None
+        if elapsed_fix_ns > 0 and elapsed_now_ns >= elapsed_fix_ns:
+            age_s = (elapsed_now_ns - elapsed_fix_ns) / 1_000_000_000.0
+        elif timestamp > 0:
+            # Fallback para aparelhos/implementações sem relógio monotônico da Location.
+            idade_epoch = time.time() - timestamp
+            if 0.0 <= idade_epoch <= 86400.0:
+                age_s = idade_epoch
+
+        recebido_monotonic = time.monotonic() - age_s if age_s is not None else time.monotonic()
+        return {
+            "provider": provider,
+            "lat": lat,
+            "lon": lon,
+            "alt": alt,
+            "accuracy": accuracy,
+            "speed": speed,
+            "timestamp": timestamp,
+            "location_ms": location_ms,
+            "elapsed_realtime_ns": elapsed_fix_ns,
+            "fix_monotonic": recebido_monotonic,
+        }
 
     def _atualizar_gps_periodicamente(self, dt):
         """Busca continuamente a posição mais recente do Android.
@@ -544,13 +717,16 @@ class AccelerometerScreen(BoxLayout):
                         continue
                     location = manager.getLastKnownLocation(provider)
                     if location is not None:
-                        self._receber_localizacao_android(location)
-                        encontrou = True
+                        dados = self._extrair_dados_localizacao(location)
+                        if dados is not None:
+                            self._receber_localizacao_android(dados)
+                            encontrou = True
                 except Exception:
                     continue
 
             if not encontrou:
                 self._selecionar_localizacao_cache()
+            self._atualizar_status_gps()
 
         except Exception as e:
             self.last_gps_error = str(e)
@@ -570,76 +746,64 @@ class AccelerometerScreen(BoxLayout):
             coarse = check_permission(Permission.ACCESS_COARSE_LOCATION)
             if fine or coarse:
                 if self._localizacao_ativa():
-                    self._iniciar_gps_apos_permissao()
+                    if not (self.gps_ativo and self._gps_listener_registered):
+                        self._iniciar_gps_apos_permissao()
                 else:
-                    self.gps_ativo = False
+                    self._parar_gps(final=False)
                     self._atualizar_status_gps_desligado()
                     Clock.schedule_once(lambda dt: self._abrir_configuracoes_localizacao(), 0.2)
         except Exception:
             pass
 
     def _receber_localizacao_android(self, location):
-        """Armazena a posição por provedor e seleciona a melhor fixação disponível."""
+        """Recebe apenas dados primitivos e seleciona a fixação mais confiável."""
         try:
-            now = time.time()
-            try:
-                provider = str(location.getProvider() or "desconhecido").lower()
-            except Exception:
-                provider = "desconhecido"
-            if provider not in ("gps", "network"):
-                provider = "gps" if provider in ("fused", "passive") else provider
+            if not isinstance(location, dict):
+                location = self._extrair_dados_localizacao(location)
+                if location is None:
+                    return
+            provider = str(location.get("provider") or "desconhecido").lower()
+            location_ms = int(location.get("location_ms") or 0)
+            elapsed_ns = int(location.get("elapsed_realtime_ns") or 0)
 
-            try:
-                location_ms = int(location.getTime())
-            except Exception:
-                location_ms = 0
-
+            previous_elapsed = self._last_elapsed_ns_by_provider.get(provider, 0)
             previous_ms = self._last_location_ms_by_provider.get(provider, 0)
-            if location_ms > 0 and location_ms <= previous_ms:
-                # Mesmo sem uma nova fixação, reavalia o provedor preferido:
-                # uma localização GPS pode ter envelhecido e a rede virar fallback.
+            if elapsed_ns > 0 and previous_elapsed > 0 and elapsed_ns <= previous_elapsed:
+                self._selecionar_localizacao_cache()
+                return
+            if not elapsed_ns and location_ms > 0 and location_ms <= previous_ms:
                 self._selecionar_localizacao_cache()
                 return
 
-            lat = float(location.getLatitude())
-            lon = float(location.getLongitude())
-            if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
-                return
-            alt = float(location.getAltitude()) if location.hasAltitude() else None
-            accuracy = float(location.getAccuracy()) if location.hasAccuracy() else None
-            speed = max(0.0, float(location.getSpeed())) if location.hasSpeed() else None
-            timestamp = (location_ms / 1000.0) if location_ms > 0 else now
-
-            candidate = {
-                "provider": provider,
-                "lat": lat,
-                "lon": lon,
-                "alt": alt,
-                "accuracy": accuracy,
-                "speed": speed,
-                "timestamp": timestamp,
-                "location_ms": location_ms,
-            }
+            candidate = dict(location)
             self._locations_by_provider[provider] = candidate
+            if elapsed_ns > 0:
+                self._last_elapsed_ns_by_provider[provider] = elapsed_ns
             if location_ms > 0:
                 self._last_location_ms_by_provider[provider] = location_ms
                 self._last_android_location_ms = max(
                     self._last_android_location_ms or 0, location_ms
                 )
-
             self._selecionar_localizacao_cache()
         except Exception as exc:
             self.last_gps_error = str(exc)
 
+    def _idade_fixacao_monotonic(self, candidate):
+        try:
+            fix_monotonic = float(candidate["fix_monotonic"])
+            idade = time.monotonic() - fix_monotonic
+            return idade if idade >= 0.0 else None
+        except (KeyError, TypeError, ValueError):
+            return None
+
     def _selecionar_localizacao_cache(self):
         """Prefere GPS preciso; usa a rede como alternativa quando necessário."""
-        now = time.time()
         candidates = []
         for provider, candidate in list(self._locations_by_provider.items()):
             if not candidate:
                 continue
-            age = max(0.0, now - float(candidate["timestamp"]))
-            if age > 15.0:
+            age = self._idade_fixacao_monotonic(candidate)
+            if age is None or age > 15.0:
                 continue
             accuracy = candidate.get("accuracy")
             accuracy_score = float(accuracy) if accuracy is not None else 100.0
@@ -651,24 +815,27 @@ class AccelerometerScreen(BoxLayout):
             return
 
         gps_candidate = self._locations_by_provider.get("gps")
+        gps_age = self._idade_fixacao_monotonic(gps_candidate) if gps_candidate else None
         if gps_candidate:
-            gps_age = max(0.0, now - float(gps_candidate["timestamp"]))
             gps_accuracy = gps_candidate.get("accuracy")
-            if gps_age <= 2.5 and gps_accuracy is not None and float(gps_accuracy) <= self.GPS_PREFERENCIA_GPS_ACURACIA_M:
+            if gps_age is not None and gps_age <= 2.5 and gps_accuracy is not None and float(gps_accuracy) <= self.GPS_PREFERENCIA_GPS_ACURACIA_M:
                 escolhido = gps_candidate
             else:
                 escolhido = min(candidates, key=lambda item: item[0])[1]
         else:
             escolhido = min(candidates, key=lambda item: item[0])[1]
 
-        chave = (escolhido["provider"], int(escolhido.get("location_ms") or round(escolhido["timestamp"] * 1000)))
+        chave = (
+            escolhido.get("provider"),
+            int(escolhido.get("elapsed_realtime_ns") or escolhido.get("location_ms") or round(escolhido["timestamp"] * 1000)),
+        )
         if chave == self._selected_location_key:
             return
         self._selected_location_key = chave
 
         lat = float(escolhido["lat"])
         lon = float(escolhido["lon"])
-        now = time.time()
+        now = time.monotonic()
         speed = escolhido.get("speed")
         self.gps_lat = lat
         self.gps_lon = lon
@@ -693,6 +860,7 @@ class AccelerometerScreen(BoxLayout):
         self.last_speed_time = now
         self.last_location_time = now
         self.gps_timestamp = float(escolhido["timestamp"])
+        self.gps_fix_monotonic = float(escolhido["fix_monotonic"])
         Clock.schedule_once(lambda dt: self._atualizar_status_gps(), 0)
 
     @staticmethod
@@ -730,13 +898,14 @@ class AccelerometerScreen(BoxLayout):
             if self.gps_lat is None or self.gps_lon is None:
                 self.ids.lbl_gps.text = "GPS: aguardando localização..."
                 return
-            age = max(0.0, time.time() - self.gps_timestamp) if self.gps_timestamp else 0
+            age = (time.monotonic() - self.gps_fix_monotonic) if self.gps_fix_monotonic is not None else None
+            age_txt = f"{age:.1f}s" if age is not None and age >= 0 else "--"
             speed_kmh = self.gps_speed * 3.6 if self.gps_speed is not None else None
             speed_txt = f"{self.gps_speed:.2f} m/s | {speed_kmh:.2f} km/h" if speed_kmh is not None else "--"
             acc_txt = f"±{self.gps_accuracy:.1f} m" if self.gps_accuracy is not None else "--"
             self.ids.lbl_gps.text = (
                 f"GPS: {self.gps_lat:.6f}, {self.gps_lon:.6f}\n"
-                f"Velocidade: {speed_txt} | Precisão: {acc_txt} | idade: {age:.1f}s"
+                f"Velocidade: {speed_txt} | Precisão: {acc_txt} | idade: {age_txt}"
             )
             self.ids.lbl_gps_detalhes.text = (
                 f"Fonte: {self.gps_source}\n"
@@ -1088,18 +1257,31 @@ class AccelerometerScreen(BoxLayout):
             self._ultima_coord_mapa = (lat, lon)
 
             if len(self.pontos_mapa) > self.MAX_PONTOS_MAPA:
-                self.pontos_mapa.pop(0)
-                if self._map_view is not None and self._map_markers:
-                    antigo = self._map_markers.pop(0)
-                    try:
-                        self._map_view.remove_marker(antigo)
-                    except Exception:
-                        pass
+                removido = self.pontos_mapa.pop(0)
+                if self._map_points_source is self.pontos_mapa and self._map_build_queue:
+                    # A fila conserva a mesma ordem da lista de pontos. Ao
+                    # descartar o mais antigo, ajusta também o índice e o
+                    # marcador correspondente, sem deixar itens órfãos na fila.
+                    if self._map_build_queue[0] is removido:
+                        del self._map_build_queue[0]
+                        if self._map_build_index > 0:
+                            self._map_build_index -= 1
+                            if self._map_markers and self._map_view is not None:
+                                antigo = self._map_markers.pop(0)
+                                try:
+                                    self._map_view.remove_marker(antigo)
+                                except Exception:
+                                    pass
 
             if self._map_view is not None and self._map_points_source is self.pontos_mapa:
-                # Se a carga inicial estiver em andamento, enfileira o novo ponto.
-                # Caso contrário, adiciona apenas o marcador recém-chegado.
-                if self._map_build_event is not None:
+                # Com a janela do mapa fechada, apenas enfileira os novos pontos;
+                # a renderização continua quando o usuário reabrir o mapa.
+                mapa_aberto = bool(self._map_popup is not None and self._map_is_open)
+                if (
+                    self._map_build_event is not None
+                    or not mapa_aberto
+                    or self._map_build_index < len(self._map_build_queue)
+                ):
                     self._map_build_queue.append(ponto)
                 else:
                     try:
@@ -1122,8 +1304,8 @@ class AccelerometerScreen(BoxLayout):
             gps_ts = self.gps_timestamp
             if gps_ts is None:
                 return
-            gps_age = max(0.0, time.time() - float(gps_ts))
-            if gps_age > self.GPS_IDADE_MAX_MAPA_S:
+            gps_age = (time.monotonic() - self.gps_fix_monotonic) if self.gps_fix_monotonic is not None else None
+            if gps_age is None or gps_age < 0.0 or gps_age > self.GPS_IDADE_MAX_MAPA_S:
                 return
             gps_key = round(float(gps_ts), 3)
             if gps_key == self._ultimo_gps_processado_mapa:
@@ -1228,6 +1410,7 @@ class AccelerometerScreen(BoxLayout):
             self._map_summary_label.text = f"Pontos: {len(pontos)} | Estimados: {estimados}"
 
     def _cancelar_lote_marcadores(self):
+        self._map_generation += 1
         if self._map_build_event is not None:
             try:
                 self._map_build_event.cancel()
@@ -1238,16 +1421,25 @@ class AccelerometerScreen(BoxLayout):
     def _iniciar_lote_marcadores(self):
         if self._map_view is None or self._map_popup is None:
             return
+        if not self._map_is_open:
+            return
         if self._map_build_index >= len(self._map_build_queue):
             return
         if self._map_build_event is None:
+            generation = self._map_generation
             self._map_build_event = Clock.schedule_interval(
-                self._construir_lote_marcadores, self.INTERVALO_LOTE_MAPA_S
+                lambda dt, gen=generation: self._construir_lote_marcadores(dt, gen),
+                self.INTERVALO_LOTE_MAPA_S,
             )
 
-    def _construir_lote_marcadores(self, _dt):
+    def _construir_lote_marcadores(self, _dt, generation=None):
         """Adiciona poucos marcadores por quadro para evitar pico de renderização."""
-        if self._map_view is None:
+        if (
+            self._map_view is None
+            or self._map_popup is None
+            or not self._map_is_open
+            or (generation is not None and generation != self._map_generation)
+        ):
             self._cancelar_lote_marcadores()
             return False
         fim = min(
@@ -1325,8 +1517,9 @@ class AccelerometerScreen(BoxLayout):
         if self._map_popup is not None and self._map_view is not None:
             if chave != self._map_dataset_key or pontos is not self._map_points_source:
                 self._trocar_conjunto_mapa(pontos, chave, titulo)
+            self._map_is_open = True
             self._map_popup.open()
-            self._iniciar_lote_marcadores()
+            Clock.schedule_once(lambda dt: self._iniciar_lote_marcadores(), 0.25)
             return
 
         centro_lat = self.gps_lat if self.gps_lat is not None else 0.0
@@ -1399,12 +1592,14 @@ class AccelerometerScreen(BoxLayout):
         def ao_fechar(*_):
             # Não descarrega o mapa nem destrói marcadores. A próxima abertura
             # reutiliza os widgets; se a carga ainda não terminou, ela é pausada.
+            self._map_is_open = False
             self._cancelar_lote_marcadores()
 
         popup.bind(on_dismiss=ao_fechar)
+        self._map_is_open = True
         popup.open()
         self._atualizar_resumo_mapa()
-        self._iniciar_lote_marcadores()
+        Clock.schedule_once(lambda dt: self._iniciar_lote_marcadores(), 0.25)
 
     # ---------- IMPORTAÇÃO DE CSV PARA MAPA ----------
     @staticmethod
@@ -1504,16 +1699,8 @@ class AccelerometerScreen(BoxLayout):
             pass
 
     @mainthread
-    def _abrir_mapa_csv_texto(self, texto, identificador):
-        """Processa e abre o mapa no loop principal do Kivy.
-
-        O callback Android on_activity_result pode ser chamado fora da thread
-        gráfica. O decorador @mainthread garante que parsing seguido da criação
-        de Popup, Label, MapView e MapMarker ocorra no loop principal.
-        """
+    def _abrir_mapa_csv_pontos(self, pontos, identificador):
         try:
-            texto = texto.lstrip("\ufeff")
-            pontos = self._pontos_a_partir_do_csv(io.StringIO(texto))
             self._pontos_csv_importado = pontos
             nome = os.path.basename(str(identificador)) or "CSV importado"
             self.ids.lbl_registro.text = (
@@ -1524,6 +1711,15 @@ class AccelerometerScreen(BoxLayout):
                 titulo=f"Mapa do CSV: {nome}",
                 chave=f"csv:{identificador}",
             )
+        except Exception as exc:
+            self._mostrar_erro_importacao_csv(str(exc))
+
+    def _abrir_mapa_csv_texto(self, texto, identificador):
+        """Compatibilidade para conteúdo textual já carregado em memória."""
+        try:
+            texto = texto.lstrip("\ufeff")
+            pontos = self._pontos_a_partir_do_csv(io.StringIO(texto))
+            self._abrir_mapa_csv_pontos(pontos, identificador)
         except Exception as exc:
             self._mostrar_erro_importacao_csv(str(exc))
 
@@ -1585,8 +1781,8 @@ class AccelerometerScreen(BoxLayout):
             popup.dismiss()
             try:
                 with open(caminho, "r", newline="", encoding="utf-8-sig") as arquivo:
-                    texto = arquivo.read()
-                self._abrir_mapa_csv_texto(texto, caminho)
+                    pontos = self._pontos_a_partir_do_csv(arquivo)
+                self._abrir_mapa_csv_pontos(pontos, caminho)
             except Exception as exc:
                 self.ids.lbl_registro.text = f"Erro ao ler CSV: {exc}"
         abrir.bind(on_release=abrir_selecionado)
@@ -1618,14 +1814,26 @@ class AccelerometerScreen(BoxLayout):
             resolver = PythonActivity.mActivity.getContentResolver()
             stream = resolver.openInputStream(uri)
             reader = BufferedReader(InputStreamReader(stream, "UTF-8"))
-            linhas = []
-            while True:
-                linha = reader.readLine()
-                if linha is None:
-                    break
-                linhas.append(str(linha))
+            primeira_linha = reader.readLine()
+            if primeira_linha is None:
+                raise ValueError("O arquivo CSV está vazio.")
+            primeira_linha = str(primeira_linha).lstrip("\ufeff")
+
+            def linhas_csv():
+                yield primeira_linha
+                while True:
+                    linha = reader.readLine()
+                    if linha is None:
+                        break
+                    yield str(linha)
+
+            pontos = self._pontos_a_partir_do_csv(linhas_csv())
             nome = str(uri.getLastPathSegment() or "arquivo.csv")
-            self._abrir_mapa_csv_texto("\n".join(linhas), nome)
+            Clock.schedule_once(
+                lambda dt, dados=pontos, arquivo=nome:
+                    self._abrir_mapa_csv_pontos(dados, arquivo),
+                0,
+            )
         except Exception as exc:
             # Este callback pode não estar na thread gráfica; não tocar em
             # widgets diretamente. O método decorado agenda a atualização.
@@ -1693,9 +1901,11 @@ class AccelerometerScreen(BoxLayout):
             timestamp = time.time()
             tempo = timestamp - self.inicio_gravacao
             gps_age = (
-                timestamp - self.gps_timestamp
-                if self.gps_timestamp is not None else None
+                time.monotonic() - self.gps_fix_monotonic
+                if self.gps_fix_monotonic is not None else None
             )
+            if gps_age is not None and gps_age < 0.0:
+                gps_age = None
 
             linha = [
                 str(self.total_amostras + 1),
@@ -1929,26 +2139,33 @@ class AccelerometerScreen(BoxLayout):
             self.iniciar_gravacao(modo="completa")
 
     def disable_sensor(self):
+        # Primeiro invalida callbacks e remove o listener Java. Isso evita que
+        # uma atualização GPS tente alterar o mapa durante o descarregamento.
+        self._parar_gps(final=True)
         self._cancelar_lote_marcadores()
+
+        popup = self._map_popup
+        mapa = self._map_view
+        self._map_popup = None
+        self._map_is_open = False
+        self._map_view = None
+        self._map_markers = []
+        self._map_points_source = None
+        self._map_build_queue = []
+        self._map_build_index = 0
+        self._map_dataset_key = None
+        self._map_summary_label = None
         try:
-            if self._map_view is not None:
-                self._map_view.unload()
-                self._map_view = None
-                self._map_markers = []
-                self._map_popup = None
-                self._map_points_source = None
-                self._map_build_queue = []
-                self._map_build_index = 0
-                self._map_dataset_key = None
-                self._map_summary_label = None
+            if popup is not None:
+                popup.dismiss()
         except Exception:
             pass
         try:
-            if self._gps_poll_event is not None:
-                self._gps_poll_event.cancel()
-                self._gps_poll_event = None
+            if mapa is not None:
+                mapa.unload()
         except Exception:
             pass
+
         try:
             if self.gravando:
                 self.gravando = False
@@ -1964,11 +2181,7 @@ class AccelerometerScreen(BoxLayout):
         try:
             if self.sensor_ativo:
                 accelerometer.disable()
-        except Exception:
-            pass
-        try:
-            if self._location_manager is not None and self._gps_listener is not None:
-                self._location_manager.removeUpdates(self._gps_listener)
+                self.sensor_ativo = False
         except Exception:
             pass
 

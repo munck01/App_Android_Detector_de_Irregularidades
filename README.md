@@ -1,9 +1,23 @@
-# Teste Acelerometro — v2.6.10 Processamento experimental 10/5
+# Teste Acelerometro — v2.6.12 Processamento experimental 10/5
 
-## Alterações da versão 2.6.10
-- Corrigido o fluxo de importação Android para que parsing associado à abertura do mapa, criação de widgets e atualização da interface sejam executados na thread principal do Kivy (`@mainthread`).
-- O callback `on_activity_result` não atualiza mais diretamente widgets nem cria elementos gráficos.
-- Mantidas a seleção de CSV, a renderização gradual/reutilização de marcadores e o processamento experimental 10/5.
+## Correção da versão 2.6.12
+- Corrigida a renderização dos marcadores: o Kivy 2.3.1 não possui a propriedade pública `Popup.is_open`; a versão 2.6.11 usava essa verificação e interrompia a construção dos lotes antes de adicionar qualquer marcador.
+- O estado de abertura do mapa agora é controlado pelo próprio aplicativo e sincronizado com a abertura/fechamento do popup.
+- O encerramento do aplicativo também fecha o popup sem depender de uma propriedade inexistente.
+- Mantidos o limite visual de 800 marcadores, a renderização em lotes, o gerenciamento do GPS, a importação de CSV e o processamento 10/5.
+
+
+## Alterações da versão 2.6.11
+- Corrigido o ciclo de vida do GPS: o listener anterior é removido antes de uma nova inscrição, as inscrições são idempotentes ao retornar ao app e o listener é mantido vivo enquanto o Android pode concluir callbacks pendentes.
+- Os callbacks do Android extraem os dados da localização e passam apenas valores simples ao loop do Kivy, reduzindo o uso de objetos Java entre threads.
+- A idade do GPS passa a usar o relógio monotônico da própria localização (`Location.getElapsedRealtimeNanos`) e `SystemClock.elapsedRealtimeNanos`; o timestamp Unix continua separado para exibição e registro no CSV.
+- O mapa limita a janela visual a 800 marcadores e os adiciona em lotes menores e mais espaçados. Os pontos novos ficam em fila quando o mapa está fechado.
+- A importação Android e desktop percorre o CSV em fluxo, sem manter simultaneamente uma lista de todas as linhas e uma cópia integral do texto.
+- Mantidos média móvel 10, energia 5, limites de classificação, conteúdo do CSV bruto e correção local da trajetória.
+
+## Histórico da versão 2.6.10
+- O callback Android de retorno do seletor permanece separado da criação de widgets e da atualização da interface.
+- Mantida a importação de CSV em thread gráfica para a abertura do mapa.
 
 # Teste Acelerometro — v2.6.9 Processamento experimental 10/5
 
@@ -19,7 +33,7 @@
 - Troca do conjunto exibido remove os marcadores anteriores sem alterar o CSV da coleta.
 - Nova função **MAPA DE CSV SALVO**, com seletor de documentos no Android e seletor de arquivos no desktop.
 - Importação dos pontos classificados a partir das colunas de coordenadas do mapa, com alternativa para as coordenadas GPS originais.
-- Importação mantém o limite visual de 1.500 marcadores e respeita o espaçamento mínimo de 2 m; o CSV original não é modificado.
+- Importação mantinha o limite visual de 1.500 marcadores e respeita o espaçamento mínimo de 2 m; o CSV original não é modificado.
 - Os parâmetros de processamento permanecem inalterados: média móvel 10 e energia 5, sem normalização.
 
 ## Histórico da versão 2.6.7
@@ -74,7 +88,7 @@ A energia **não é normalizada**. Os limites abaixo são experimentais e devem 
 
 A nota 0 participa da trajetória como uma possível âncora, mas não recebe marcador. Como a média móvel precisa acumular 10 amostras e a janela de energia precisa acumular outras 5 amostras corrigidas, as primeiras 13 amostras ficam sem energia/nota; o primeiro resultado válido é calculado na 14ª amostra (aproximadamente 0,65–0,70 s a 20 Hz).
 
-Não há linha conectando os marcadores. Para evitar sobreposição visual, o aplicativo mantém a distância mínima de 2 m entre marcadores exibidos. Para controlar o consumo de memória, a lista visual mantém no máximo 1.500 marcadores recentes por coleta; o CSV continua registrando todas as amostras.
+Não há linha conectando os marcadores. Para evitar sobreposição visual, o aplicativo mantém a distância mínima de 2 m entre marcadores exibidos. Para controlar o consumo de memória, a lista visual mantém no máximo 800 marcadores recentes por coleta; o CSV continua registrando todas as amostras.
 
 ## Velocidade de referência para coletas
 O formulário inicia com velocidade planejada de 40 km/h. Essa velocidade é uma referência experimental para facilitar a comparação entre passagens, não uma exigência do aplicativo. Realize coletas nessa faixa somente quando o limite da via, o trânsito e as condições de segurança permitirem. Em trechos nos quais 40 km/h não seja adequado, registre a velocidade planejada/real e analise essas passagens separadamente.
