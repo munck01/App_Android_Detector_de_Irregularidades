@@ -233,18 +233,50 @@ class AccelerometerScreen(BoxLayout):
         if not getattr(self, "coleta_pendente_exportacao", False):
             self.ids.lbl_registro.text = "Não há coleta pendente para descartar."
             return
-        layout = BoxLayout(orientation="vertical", spacing=dp(12), padding=dp(14))
-        layout.add_widget(Label(
-            text="Esta coleta será apagada e não poderá ser recuperada. Deseja continuar?",
-            halign="center", valign="middle"
-        ))
-        botoes = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(10))
-        cancelar = Button(text="CANCELAR", font_size="14sp")
-        descartar = Button(text="DESCARTAR", font_size="14sp", background_normal="", background_color=(0.72, 0.20, 0.20, 1))
+        # A mensagem usa largura limitada e quebra automática de linha para
+        # permanecer inteiramente visível em telas menores.
+        altura_popup = min(dp(230), max(dp(190), Window.height * 0.42))
+        altura_conteudo = altura_popup - dp(44)  # reserva a barra de título
+        layout = BoxLayout(
+            orientation="vertical",
+            spacing=dp(10),
+            padding=(dp(14), dp(12)),
+            size_hint=(1, 1),
+        )
+        mensagem = Label(
+            text="Esta coleta será apagada e não poderá ser recuperada.\nDeseja continuar?",
+            font_size="14sp",
+            halign="center",
+            valign="middle",
+            text_size=(None, None),
+            size_hint_y=1,
+        )
+        mensagem.bind(
+            size=lambda widget, size: setattr(
+                widget, "text_size", (max(0, size[0] - dp(8)), size[1])
+            )
+        )
+        layout.add_widget(mensagem)
+
+        botoes = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(10))
+        cancelar = Button(text="CANCELAR", font_size="13sp")
+        descartar = Button(
+            text="DESCARTAR",
+            font_size="13sp",
+            background_normal="",
+            background_down="",
+            background_color=(0.72, 0.20, 0.20, 1),
+        )
         botoes.add_widget(cancelar)
         botoes.add_widget(descartar)
         layout.add_widget(botoes)
-        popup = Popup(title="Descartar coleta?", content=layout, size_hint=(0.88, 0.38), auto_dismiss=False)
+        popup = Popup(
+            title="Descartar coleta?",
+            content=layout,
+            size_hint=(0.90, None),
+            height=altura_popup,
+            auto_dismiss=False,
+        )
         cancelar.bind(on_release=lambda *_: popup.dismiss())
         descartar.bind(on_release=lambda *_: (popup.dismiss(), self.descartar_coleta()))
         popup.open()
@@ -1492,6 +1524,17 @@ class AccelerometerScreen(BoxLayout):
                 pass
         self._atualizar_resumo_mapa()
 
+    def fechar_mapa(self):
+        """Fecha o mapa e retorna à tela principal sem descartar os marcadores."""
+        popup = self._map_popup
+        if popup is not None and self._map_is_open:
+            try:
+                popup.dismiss()
+            except Exception:
+                # Mantém o retorno seguro mesmo se a janela já tiver sido fechada.
+                self._map_is_open = False
+                self._cancelar_lote_marcadores()
+
     def abrir_mapa(self, pontos=None, titulo=None, chave=None):
         if not MAPVIEW_OK:
             mensagem = (
@@ -1528,16 +1571,43 @@ class AccelerometerScreen(BoxLayout):
             centro_lat = pontos[len(pontos) // 2].get("lat", centro_lat)
             centro_lon = pontos[len(pontos) // 2].get("lon", centro_lon)
 
-        layout = BoxLayout(orientation="vertical", spacing=dp(4), padding=dp(6))
-        topo = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
+        layout = BoxLayout(orientation="vertical", spacing=dp(5), padding=dp(7))
+        topo = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(6))
+
+        voltar = Button(
+            text="VOLTAR",
+            size_hint_x=None,
+            width=dp(105),
+            font_size="10sp",
+            bold=True,
+            background_normal="",
+            background_down="",
+            background_color=(0.12, 0.39, 0.52, 1),
+        )
+        topo.add_widget(voltar)
+
         self._map_summary_label = Label(
-            text=f"Pontos: {len(pontos)}", halign="left", valign="middle"
+            text=f"{len(pontos)} pontos no mapa",
+            halign="left",
+            valign="middle",
+            font_size="11sp",
+            color=(0.16, 0.22, 0.29, 1),
         )
         self._map_summary_label.bind(
             size=lambda w, size: setattr(w, "text_size", size)
         )
         topo.add_widget(self._map_summary_label)
-        centralizar = Button(text="CENTRAR GPS", size_hint_x=None, width=dp(112))
+
+        centralizar = Button(
+            text="CENTRAR GPS",
+            size_hint_x=None,
+            width=dp(105),
+            font_size="10sp",
+            bold=True,
+            background_normal="",
+            background_down="",
+            background_color=(0.12, 0.39, 0.52, 1),
+        )
         topo.add_widget(centralizar)
         layout.add_widget(topo)
 
@@ -1596,6 +1666,7 @@ class AccelerometerScreen(BoxLayout):
             self._cancelar_lote_marcadores()
 
         popup.bind(on_dismiss=ao_fechar)
+        voltar.bind(on_release=lambda *_: self.fechar_mapa())
         self._map_is_open = True
         popup.open()
         self._atualizar_resumo_mapa()
@@ -1613,67 +1684,191 @@ class AccelerometerScreen(BoxLayout):
             return padrao
 
     def _pontos_a_partir_do_csv(self, arquivo_texto):
+        """Lê pontos de um CSV e calcula notas ausentes apenas em memória.
+
+        Prioridade quando a coluna de notas não existe:
+        1. Recalcular o processamento 10/5 a partir da aceleração bruta;
+        2. Se os dados brutos não existirem, classificar a energia já registrada.
+
+        O arquivo recebido é somente lido; este método nunca grava ou altera o CSV.
+        """
         leitor = csv.DictReader(arquivo_texto)
         if not leitor.fieldnames:
             raise ValueError("O arquivo está vazio ou não possui cabeçalho CSV.")
-        colunas = set(leitor.fieldnames)
-        if not ({"nota_irregularidade", "nota"} & colunas):
-            raise ValueError("Não encontrei a coluna nota_irregularidade no CSV.")
-        if not ({"gps_latitude_mapa", "gps_latitude"} & colunas) or not (
-            {"gps_longitude_mapa", "gps_longitude"} & colunas
-        ):
-            raise ValueError("Não encontrei as colunas de latitude e longitude GPS.")
 
+        # Normaliza espaços e capitalização do cabeçalho sem alterar os valores.
+        mapa_colunas = {
+            str(nome).strip().casefold(): nome
+            for nome in leitor.fieldnames
+            if nome is not None and str(nome).strip()
+        }
+
+        def localizar_coluna(*nomes):
+            for nome in nomes:
+                original = mapa_colunas.get(nome.casefold())
+                if original is not None:
+                    return original
+            return None
+
+        def obter(linha, coluna):
+            return linha.get(coluna) if coluna is not None else None
+
+        coluna_nota = localizar_coluna("nota_irregularidade", "nota")
+        coluna_energia = localizar_coluna(
+            "energia_janela_5_amostras", "energia", "energy",
+            "energia_janela", "energia_sinal"
+        )
+        coluna_magnitude = localizar_coluna(
+            "magnitude_bruta_m_s2", "magnitude_m_s2", "magnitude_bruta",
+            "magnitude"
+        )
+        colunas_eixos = (
+            localizar_coluna("aceleracao_x_bruta_m_s2", "aceleracao_x_m_s2", "aceleracao_x", "accel_x_m_s2", "accel_x", "acceleration_x_m_s2", "acceleration_x", "accelerometer_x", "ax"),
+            localizar_coluna("aceleracao_y_bruta_m_s2", "aceleracao_y_m_s2", "aceleracao_y", "accel_y_m_s2", "accel_y", "acceleration_y_m_s2", "acceleration_y", "accelerometer_y", "ay"),
+            localizar_coluna("aceleracao_z_bruta_m_s2", "aceleracao_z_m_s2", "aceleracao_z", "accel_z_m_s2", "accel_z", "acceleration_z_m_s2", "acceleration_z", "accelerometer_z", "az"),
+        )
+        possui_sinal_bruto = coluna_magnitude is not None or all(colunas_eixos)
+
+        coluna_lat_mapa = localizar_coluna("gps_latitude_mapa", "latitude_mapa")
+        coluna_lon_mapa = localizar_coluna("gps_longitude_mapa", "longitude_mapa")
+        coluna_lat = localizar_coluna("gps_latitude", "latitude", "lat")
+        coluna_lon = localizar_coluna("gps_longitude", "longitude", "lon")
+        if not ((coluna_lat_mapa and coluna_lon_mapa) or (coluna_lat and coluna_lon)):
+            raise ValueError(
+                "Não encontrei pares de latitude e longitude no CSV. "
+                "São necessárias gps_latitude/gps_longitude ou as coordenadas do mapa."
+            )
+
+        # Sem coluna de nota, preferimos recalcular 10/5 com o sinal bruto.
+        # Assim não reaproveitamos por engano energias de versões antigas.
+        recalcular_sinal = coluna_nota is None and possui_sinal_bruto
+        if coluna_nota is None and not possui_sinal_bruto and coluna_energia is None:
+            raise ValueError(
+                "Este CSV não possui coluna de notas, energia ou aceleração bruta. "
+                "Para calcular as notas, o arquivo precisa conter magnitude_bruta_m_s2 "
+                "ou as três componentes de aceleração, além das coordenadas."
+            )
+
+        janela_magnitude = deque(maxlen=self.JANELA_MEDIA)
+        janela_corrigida = deque(maxlen=self.JANELA_ENERGIA)
         pontos = deque(maxlen=self.MAX_PONTOS_MAPA)
         ultima_coord = None
+        total_notas_calculadas = 0
+        origem_calculo = None
+
         for linha in leitor:
-            nota = self._numero_csv(
-                linha.get("nota_irregularidade", linha.get("nota")), None
-            )
-            lat_mapa = self._numero_csv(linha.get("gps_latitude_mapa"), None)
-            lon_mapa = self._numero_csv(linha.get("gps_longitude_mapa"), None)
-            lat_original = self._numero_csv(linha.get("gps_latitude"), None)
-            lon_original = self._numero_csv(linha.get("gps_longitude"), None)
+            # Gera a nota em memória a partir do processamento experimental 10/5.
+            nota_recalculada = None
+            energia_recalculada = None
+            if possui_sinal_bruto and (recalcular_sinal or coluna_nota is not None):
+                magnitude = self._numero_csv(obter(linha, coluna_magnitude), None)
+                if magnitude is None and all(colunas_eixos):
+                    componentes = [
+                        self._numero_csv(obter(linha, coluna), None)
+                        for coluna in colunas_eixos
+                    ]
+                    if all(valor is not None for valor in componentes):
+                        magnitude = math.sqrt(sum(valor * valor for valor in componentes))
+                if magnitude is not None:
+                    janela_magnitude.append(float(magnitude))
+                    if len(janela_magnitude) == self.JANELA_MEDIA:
+                        media = sum(janela_magnitude) / self.JANELA_MEDIA
+                        corrigida = float(magnitude) - media
+                        janela_corrigida.append(corrigida)
+                        if len(janela_corrigida) == self.JANELA_ENERGIA:
+                            energia_recalculada = sum(valor * valor for valor in janela_corrigida)
+                            nota_recalculada = self.classificar_energia(energia_recalculada)
+
+            nota_original = self._numero_csv(obter(linha, coluna_nota), None)
+            nota = None
+            nota_calculada = False
+            energia = self._numero_csv(obter(linha, coluna_energia), None)
+
+            if nota_original is not None:
+                nota_inteira = int(round(nota_original))
+                if abs(nota_original - nota_inteira) < 1e-6 and 0 <= nota_inteira <= 5:
+                    nota = nota_inteira
+            if nota is None and recalcular_sinal and nota_recalculada is not None:
+                nota = nota_recalculada
+                energia = energia_recalculada
+                nota_calculada = True
+                origem_calculo = "aceleracao_bruta_10_5"
+            elif nota is None and energia is not None:
+                nota = self.classificar_energia(energia)
+                nota_calculada = True
+                origem_calculo = origem_calculo or "energia_presente_no_csv"
+            elif nota is None and nota_recalculada is not None:
+                nota = nota_recalculada
+                energia = energia_recalculada
+                nota_calculada = True
+                origem_calculo = "aceleracao_bruta_10_5"
+
+            if nota is None:
+                continue
+
+            lat_mapa = self._numero_csv(obter(linha, coluna_lat_mapa), None)
+            lon_mapa = self._numero_csv(obter(linha, coluna_lon_mapa), None)
+            lat_original = self._numero_csv(obter(linha, coluna_lat), None)
+            lon_original = self._numero_csv(obter(linha, coluna_lon), None)
             if lat_mapa is not None and lon_mapa is not None:
                 lat, lon = lat_mapa, lon_mapa
             else:
                 lat, lon = lat_original, lon_original
-            if nota is None or int(nota) <= 0 or lat is None or lon is None:
-                continue
-            nota = int(nota)
-            if nota not in self.CORES_NOTAS or not (
+
+            if lat is None or lon is None or not (
                 -90 <= lat <= 90 and -180 <= lon <= 180
             ):
+                continue
+            if nota not in self.CORES_NOTAS:
+                continue
+            # Nota 0 não cria marcador, como na coleta em tempo real.
+            if nota == 0:
                 continue
             if ultima_coord is not None and self._distancia_m(
                 ultima_coord[0], ultima_coord[1], lat, lon
             ) < self.DISTANCIA_MINIMA_PONTO_M:
                 continue
+
+            def numero_coluna(*nomes):
+                return self._numero_csv(obter(linha, localizar_coluna(*nomes)), None)
+
+            timestamp = (
+                numero_coluna("gps_timestamp_fix_epoch_s")
+                or numero_coluna("timestamp_epoch_s", "timestamp", "tempo_epoch_s")
+                or time.time()
+            )
             ponto = {
                 "lat": lat,
                 "lon": lon,
                 "lat_original": lat_original if lat_original is not None else lat,
                 "lon_original": lon_original if lon_original is not None else lon,
-                "nota": nota,
-                "energia": self._numero_csv(linha.get("energia_janela_5_amostras"), None),
-                "velocidade_m_s": self._numero_csv(linha.get("gps_velocidade_m_s"), None),
-                "fonte_velocidade": linha.get("gps_fonte_velocidade") or "desconhecida",
-                "precisao": self._numero_csv(linha.get("gps_precisao_m"), None),
-                "provedor": linha.get("gps_provedor") or "desconhecido",
-                "timestamp": (
-                    self._numero_csv(linha.get("gps_timestamp_fix_epoch_s"), None)
-                    or self._numero_csv(linha.get("timestamp_epoch_s"), time.time())
-                ),
-                "metodo_ajuste": linha.get("gps_metodo_ajuste_mapa") or "csv_importado",
-                "confianca_ajuste": linha.get("gps_confianca_ajuste_mapa") or "nao_informada",
+                "nota": int(nota),
+                "energia": energia,
+                "velocidade_m_s": numero_coluna("gps_velocidade_m_s", "velocidade_m_s", "speed_m_s"),
+                "fonte_velocidade": obter(linha, localizar_coluna("gps_fonte_velocidade")) or "desconhecida",
+                "precisao": numero_coluna("gps_precisao_m", "precisao_gps_m"),
+                "provedor": obter(linha, localizar_coluna("gps_provedor")) or "desconhecido",
+                "timestamp": timestamp,
+                "metodo_ajuste": obter(linha, localizar_coluna("gps_metodo_ajuste_mapa")) or "csv_importado",
+                "confianca_ajuste": obter(linha, localizar_coluna("gps_confianca_ajuste_mapa")) or "nao_informada",
+                "nota_calculada_importacao": bool(nota_calculada),
+                "origem_nota_importacao": origem_calculo if nota_calculada else "coluna_nota_csv",
             }
             pontos.append(ponto)
             ultima_coord = (lat, lon)
+            if nota_calculada:
+                total_notas_calculadas += 1
+
         if not pontos:
             raise ValueError(
                 "Não encontrei pontos classificados com coordenadas válidas neste CSV. "
-                "Confira se o arquivo foi exportado pelo aplicativo e contém dados GPS."
+                "As notas 0 não geram marcadores; verifique também se as coordenadas "
+                "estão preenchidas e se o arquivo possui dados de aceleração ou energia."
             )
+
+        # Informação para diagnóstico/testes; não é gravada no arquivo selecionado.
+        self._ultima_importacao_notas_calculadas = total_notas_calculadas
+        self._ultima_importacao_origem_notas = origem_calculo
         return list(pontos)
 
     @mainthread
@@ -1703,9 +1898,24 @@ class AccelerometerScreen(BoxLayout):
         try:
             self._pontos_csv_importado = pontos
             nome = os.path.basename(str(identificador)) or "CSV importado"
-            self.ids.lbl_registro.text = (
-                f"CSV carregado para o mapa: {len(pontos)} marcadores exibíveis."
+            calculadas = sum(
+                1 for ponto in pontos
+                if ponto.get("nota_calculada_importacao", False)
             )
+            if calculadas:
+                origem = getattr(self, "_ultima_importacao_origem_notas", None)
+                if origem == "aceleracao_bruta_10_5":
+                    detalhe = "notas recalculadas em memória pelo processamento 10/5"
+                else:
+                    detalhe = "notas calculadas em memória a partir da energia do CSV"
+                self.ids.lbl_registro.text = (
+                    f"CSV carregado: {len(pontos)} marcadores. "
+                    f"{detalhe}; arquivo original preservado."
+                )
+            else:
+                self.ids.lbl_registro.text = (
+                    f"CSV carregado para o mapa: {len(pontos)} marcadores exibíveis."
+                )
             self.abrir_mapa(
                 pontos=pontos,
                 titulo=f"Mapa do CSV: {nome}",

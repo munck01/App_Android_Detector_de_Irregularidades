@@ -1,4 +1,21 @@
-# Teste Acelerometro — v2.6.12 Processamento experimental 10/5
+# Teste Acelerometro — v2.6.14 Importação flexível de CSV e ajustes de interface
+
+## Alterações da versão 2.6.14
+- Botão **VOLTAR** do mapa padronizado para ter as mesmas dimensões, tipografia e cor do botão **CENTRAR GPS**.
+- A importação de CSV agora aceita arquivos sem coluna de notas. Quando há aceleração bruta, o aplicativo recalcula magnitude, média móvel de 10 amostras, energia em janela de 5 amostras e notas em memória, usando a configuração experimental atual.
+- Quando o CSV não contém notas nem os dados brutos necessários ao recálculo, mas contém uma coluna de energia, as notas são calculadas a partir dessa energia.
+- As notas geradas durante a importação são usadas somente para montar os marcadores; o arquivo CSV selecionado não é alterado nem um novo CSV é criado.
+- A janela de confirmação de descarte foi reorganizada com texto centralizado e quebra automática de linha, botões menores e altura adaptada à tela.
+- Mantidos aquisição, processamento durante a coleta, GPS, correção da trajetória, armazenamento e exportação do CSV.
+
+# Teste Acelerometro — v2.6.13 Interface renovada e retorno do mapa
+
+## Alterações da versão 2.6.13
+- Renovação visual da tela principal, com hierarquia mais clara entre leitura do acelerômetro, localização, ações de coleta e mensagens do sistema.
+- Padronização de cores, espaçamentos, tipografia e cartões de informação, mantendo os mesmos identificadores e ações da interface.
+- Adicionado botão **VOLTAR** na barra superior do mapa para retornar diretamente à tela principal.
+- O botão de retorno fecha a janela do mapa sem descartar os marcadores já carregados; a reutilização do mapa ao reabrir permanece preservada.
+- Mantidos o processamento 10/5, os limites de classificação, a aquisição de sensores, a integração GPS, a correção local da trajetória e a estrutura de exportação CSV.
 
 ## Correção da versão 2.6.12
 - Corrigida a renderização dos marcadores: o Kivy 2.3.1 não possui a propriedade pública `Popup.is_open`; a versão 2.6.11 usava essa verificação e interrompia a construção dos lotes antes de adicionar qualquer marcador.
@@ -134,4 +151,4 @@ Faça upload do ZIP e execute:
 Configuração base: Python/HostPython 3.11.9, Kivy 2.3.1, Plyer, Pyjnius, Kivy Garden MapView, Requests, OpenSSL, Certifi, Android API 35, minAPI 24 e arquitetura arm64-v8a.
 
 ## Visualização de CSV salvo
-Na tela principal, toque em **MAPA DE CSV SALVO** e escolha um CSV exportado pelo aplicativo. O mapa utiliza `gps_latitude_mapa` e `gps_longitude_mapa` quando disponíveis, recorrendo às coordenadas GPS originais quando necessário. Somente pontos com nota maior que zero e coordenadas válidas geram marcadores. A importação é apenas de leitura: não altera o arquivo selecionado nem substitui os dados brutos da coleta atual.
+Na tela principal, toque em **MAPA DE CSV SALVO** e escolha um arquivo CSV. O mapa utiliza `gps_latitude_mapa` e `gps_longitude_mapa` quando disponíveis, recorrendo às coordenadas GPS originais quando necessário. Se o arquivo contiver uma coluna de notas, os valores válidos são utilizados. Se não houver coluna de notas, o aplicativo recalcula a classificação em memória a partir da aceleração bruta, utilizando magnitude, média móvel de 10 amostras e energia de 5 amostras; quando não houver aceleração bruta, mas existir uma coluna de energia, as notas são calculadas a partir desses valores. Somente pontos com nota maior que zero e coordenadas válidas geram marcadores. A importação é apenas de leitura: não altera o arquivo selecionado nem cria um novo CSV com as notas calculadas.
