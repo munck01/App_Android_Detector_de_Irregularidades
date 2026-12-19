@@ -7,6 +7,8 @@ from kivy.uix.spinner import Spinner
 from kivy.uix.textinput import TextInput
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.filechooser import FileChooserListView
+from kivy.uix.widget import Widget
+from kivy.graphics import Color, Line, Rectangle
 import io
 from kivy.clock import Clock, mainthread
 from kivy.utils import platform
@@ -18,7 +20,7 @@ import time
 import traceback
 from datetime import datetime
 from collections import deque
-from kivy.metrics import dp
+from kivy.metrics import dp, sp
 from kivy.properties import BooleanProperty
 
 try:
@@ -39,9 +41,128 @@ MAPVIEW_OK = False
 MAPVIEW_IMPORT_ERROR = ""
 try:
     from kivy_garden.mapview import MapView, MapMarker, MapSource
+    # Identifica o aplicativo nas requisições de tiles, em vez do User-Agent
+    # genérico da biblioteca MapView (exigência da política do servidor OSM).
+    try:
+        from kivy_garden.mapview import downloader as _mapview_downloader
+        _mapview_downloader.USER_AGENT = "DetectorDeIrregularidades/2.7.0"
+    except Exception:
+        pass
     MAPVIEW_OK = True
 except Exception as exc:
     MAPVIEW_IMPORT_ERROR = str(exc)
+
+
+
+class EnergyChart(Widget):
+    """Gráfico leve de energia x tempo, desenhado diretamente pelo Canvas do Kivy."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.data = []
+        self._y_labels = []
+        self._x_labels = []
+        for _ in range(6):
+            label = Label(
+                text="0", size_hint=(None, None), size=(dp(38), dp(18)),
+                font_size=sp(9), color=(0.76, 0.81, 0.89, 1),
+                halign="right", valign="middle",
+            )
+            label.text_size = label.size
+            self._y_labels.append(label)
+            self.add_widget(label)
+        for _ in range(3):
+            label = Label(
+                text="0 s", size_hint=(None, None), size=(dp(54), dp(18)),
+                font_size=sp(9), color=(0.76, 0.81, 0.89, 1),
+                halign="center", valign="middle",
+            )
+            label.text_size = label.size
+            self._x_labels.append(label)
+            self.add_widget(label)
+        self.bind(pos=self._redraw, size=self._redraw)
+        self._redraw()
+
+    def set_data(self, data):
+        self.data = list(data or [])
+        self._redraw()
+
+    def _redraw(self, *_args):
+        self.canvas.clear()
+        left = self.x + dp(47)
+        right = self.right - dp(12)
+        bottom = self.y + dp(27)
+        top = self.top - dp(14)
+        plot_w = max(1.0, right - left)
+        plot_h = max(1.0, top - bottom)
+
+        valores = [(float(t), float(e)) for t, e in self.data
+                   if t is not None and e is not None]
+        max_valor = max((e for _, e in valores), default=25.0)
+        y_max = max(25.0, math.ceil(max_valor / 5.0) * 5.0)
+        y_max = max(25.0, y_max)
+
+        with self.canvas:
+            Color(0.035, 0.055, 0.085, 1)
+            Rectangle(pos=self.pos, size=self.size)
+
+            # Grade horizontal e limites de intensidade usados pelo aplicativo.
+            for indice in range(6):
+                valor = y_max * indice / 5.0
+                y = bottom + plot_h * indice / 5.0
+                Color(0.22, 0.28, 0.36, 0.72)
+                Line(points=[left, y, right, y], width=dp(0.65))
+
+            limites = [
+                (5.0, (1.00, 0.92, 0.35, 0.45)),
+                (10.0, (0.87, 0.67, 0.12, 0.48)),
+                (15.0, (0.90, 0.49, 0.18, 0.48)),
+                (20.0, (0.88, 0.30, 0.27, 0.52)),
+                (25.0, (0.65, 0.25, 0.72, 0.58)),
+            ]
+            for limite, cor in limites:
+                if limite <= y_max:
+                    y = bottom + plot_h * limite / y_max
+                    Color(*cor)
+                    Line(points=[left, y, right, y], width=dp(1.0))
+
+            Color(0.55, 0.64, 0.74, 0.95)
+            Line(points=[left, bottom, left, top, right, top], width=dp(0.9))
+            Line(points=[left, bottom, right, bottom], width=dp(0.9))
+
+            if valores:
+                t_min = valores[0][0]
+                t_max = valores[-1][0]
+                if t_max - t_min < 0.001:
+                    t_min -= 0.5
+                    t_max += 0.5
+                pontos = []
+                for tempo, energia in valores:
+                    px = left + ((tempo - t_min) / (t_max - t_min)) * plot_w
+                    py = bottom + max(0.0, min(energia, y_max)) / y_max * plot_h
+                    pontos.extend([px, py])
+                if len(pontos) >= 4:
+                    Color(0.24, 0.88, 0.76, 1)
+                    Line(points=pontos, width=dp(1.65))
+                elif len(pontos) == 2:
+                    Color(0.24, 0.88, 0.76, 1)
+                    Line(points=[pontos[0]-dp(2), pontos[1], pontos[0]+dp(2), pontos[1]], width=dp(2))
+            else:
+                t_min, t_max = 0.0, 1.0
+
+        # Rótulos dos eixos ficam como widgets para manter o texto nítido.
+        for indice, label in enumerate(self._y_labels):
+            valor = y_max * indice / 5.0
+            label.text = f"{valor:.0f}"
+            label.pos = (self.x + dp(3), bottom + plot_h * indice / 5.0 - dp(9))
+            label.text_size = label.size
+        for indice, label in enumerate(self._x_labels):
+            frac = indice / 2.0
+            tempo = t_min + (t_max - t_min) * frac if valores else 0.0
+            label.text = f"{tempo:.0f} s"
+            label.pos = (left + plot_w * frac - dp(27), self.y + dp(2))
+            label.text_size = label.size
+
 
 
 class AccelerometerScreen(BoxLayout):
@@ -103,6 +224,14 @@ class AccelerometerScreen(BoxLayout):
         self.ultima_energia = None
         self.ultima_nota = None
         self.ultima_cor = ""
+        # Histórico numérico limitado apenas para a visualização do gráfico.
+        self.dados_grafico = []
+        self.MAX_PONTOS_GRAFICO = 4000
+        self._graph_popup = None
+        self._graph_chart = None
+        self._graph_summary = None
+        self._graph_refresh_event = None
+        self._graph_is_open = False
 
         # O CSV guarda todas as amostras; a lista do mapa mantém apenas uma
         # quantidade limitada de pontos para evitar crescimento excessivo de RAM.
@@ -122,6 +251,9 @@ class AccelerometerScreen(BoxLayout):
         self._map_build_event = None
         self._map_generation = 0
         self._map_summary_label = None
+        self._map_provider_selector = None
+        self._map_attribution_label = None
+        self._map_provider_name = "Padrão (OSM)"
         self._map_current_title = "Mapa de irregularidade do pavimento"
         self._pontos_csv_importado = []
         self._csv_picker_activity = None
@@ -970,6 +1102,7 @@ class AccelerometerScreen(BoxLayout):
         self.ultima_energia = None
         self.ultima_nota = None
         self.ultima_cor = ""
+        self.dados_grafico = []
         try:
             self.ids.lbl_energia.text = "Energia: aguardando janela inicial"
             self.ids.lbl_classificacao.text = "Nota: --"
@@ -1038,6 +1171,103 @@ class AccelerometerScreen(BoxLayout):
             ) + (1,)
         else:
             self.ids.lbl_classificacao.color = (0.90, 0.94, 1, 1)
+
+    # ---------- GRÁFICO DA COLETA ----------
+    def _registrar_dado_grafico(self, tempo, energia):
+        """Guarda somente os pares tempo/energia válidos, sem alterar o CSV."""
+        try:
+            self.dados_grafico.append((float(tempo), float(energia)))
+            if len(self.dados_grafico) > self.MAX_PONTOS_GRAFICO:
+                # Reduz gradualmente a densidade para manter o gráfico leve em coletas longas.
+                self.dados_grafico = self.dados_grafico[::2]
+        except (TypeError, ValueError):
+            pass
+
+    def _atualizar_grafico_ui(self, *_args):
+        if self._graph_popup is None or self._graph_chart is None:
+            return False
+        if not self._graph_is_open:
+            self._encerrar_atualizacao_grafico()
+            return False
+        dados = self.dados_grafico
+        self._graph_chart.set_data(dados)
+        if not dados:
+            self._graph_summary.text = "Nenhuma energia válida registrada nesta coleta."
+        else:
+            ultimo_tempo, ultima_energia = dados[-1]
+            self._graph_summary.text = (
+                f"{len(dados)} pontos exibidos  |  "
+                f"Última energia: {ultima_energia:.2f}  |  "
+                f"Tempo: {ultimo_tempo:.1f} s"
+            )
+        return True
+
+    def _encerrar_atualizacao_grafico(self):
+        if self._graph_refresh_event is not None:
+            try:
+                self._graph_refresh_event.cancel()
+            except Exception:
+                pass
+        self._graph_refresh_event = None
+        self._graph_is_open = False
+        self._graph_popup = None
+        self._graph_chart = None
+        self._graph_summary = None
+
+    def abrir_grafico(self):
+        """Abre energia x tempo da coleta atual ou da última coleta da sessão."""
+        if self._graph_popup is not None and self._graph_is_open:
+            self._atualizar_grafico_ui()
+            return
+
+        layout = BoxLayout(
+            orientation="vertical", spacing=dp(8), padding=(dp(10), dp(9))
+        )
+        resumo = Label(
+            text="Preparando gráfico...", size_hint_y=None, height=dp(34),
+            font_size=sp(11), color=(0.16, 0.23, 0.31, 1),
+            halign="center", valign="middle",
+        )
+        resumo.bind(size=lambda w, size: setattr(w, "text_size", size))
+        layout.add_widget(resumo)
+
+        grafico = EnergyChart(size_hint=(1, 1))
+        layout.add_widget(grafico)
+
+        explicacao = Label(
+            text=(
+                "Energia = soma dos quadrados das últimas 5 amostras corrigidas.\n"
+                "Linhas coloridas: limites das notas 1 a 5."
+            ),
+            size_hint_y=None, height=dp(42), font_size=sp(10),
+            color=(0.30, 0.37, 0.46, 1), halign="center", valign="middle",
+        )
+        explicacao.bind(size=lambda w, size: setattr(w, "text_size", size))
+        layout.add_widget(explicacao)
+
+        fechar = Button(
+            text="FECHAR", size_hint_y=None, height=dp(44),
+            font_size=sp(12), bold=True,
+            background_normal="", background_down="",
+            background_color=(0.12, 0.39, 0.52, 1),
+        )
+        layout.add_widget(fechar)
+
+        popup = Popup(
+            title="Energia ao longo da coleta", content=layout,
+            size_hint=(0.98, 0.92), auto_dismiss=True,
+        )
+        self._graph_popup = popup
+        self._graph_chart = grafico
+        self._graph_summary = resumo
+        self._graph_is_open = True
+        fechar.bind(on_release=lambda *_: popup.dismiss())
+        popup.bind(on_dismiss=lambda *_: self._encerrar_atualizacao_grafico())
+        popup.open()
+        self._atualizar_grafico_ui()
+        self._graph_refresh_event = Clock.schedule_interval(
+            self._atualizar_grafico_ui, 0.5
+        )
 
     # ---------- MAPA ----------
     def _limpar_pontos_mapa(self):
@@ -1535,6 +1765,58 @@ class AccelerometerScreen(BoxLayout):
                 self._map_is_open = False
                 self._cancelar_lote_marcadores()
 
+    # ---------- PROVEDORES DE MAPA ----------
+    @staticmethod
+    def _fonte_mapa_por_nome(nome):
+        provedores = {
+            "Padrão (OSM)": {
+                "url": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+                "cache_key": "detector_osm_standard",
+                "attribution": "© OpenStreetMap contributors",
+                "subdomains": "abc",
+            },
+            "Humanitário (HOT)": {
+                "url": "https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png",
+                "cache_key": "detector_osm_hot",
+                "attribution": "© OpenStreetMap contributors · Humanitarian OpenStreetMap Team (HOT)",
+                "subdomains": "abc",
+            },
+            "OSM França": {
+                "url": "https://{s}.tile.openstreetmap.fr/osmfr/{z}/{x}/{y}.png",
+                "cache_key": "detector_osm_fr",
+                "attribution": "© OpenStreetMap contributors · estilo OSM França",
+                "subdomains": "abc",
+            },
+        }
+        cfg = provedores.get(nome, provedores["Padrão (OSM)"])
+        fonte = MapSource(
+            url=cfg["url"], cache_key=cfg["cache_key"],
+            min_zoom=0, max_zoom=19, tile_size=256,
+            image_ext="png", attribution=cfg["attribution"],
+            subdomains=cfg["subdomains"],
+        )
+        return fonte, cfg["attribution"]
+
+    def _alterar_provedor_mapa(self, nome):
+        if nome not in ("Padrão (OSM)", "Humanitário (HOT)", "OSM França"):
+            return
+        self._map_provider_name = nome
+        mapa = self._map_view
+        if mapa is None:
+            return
+        try:
+            fonte, atribuicao = self._fonte_mapa_por_nome(nome)
+            mapa.map_source = fonte
+            if self._map_attribution_label is not None:
+                self._map_attribution_label.text = atribuicao
+            if self._map_summary_label is not None:
+                self._atualizar_resumo_mapa()
+        except Exception as exc:
+            try:
+                self.ids.lbl_registro.text = f"Não foi possível trocar o mapa-base: {exc}"
+            except Exception:
+                pass
+
     def abrir_mapa(self, pontos=None, titulo=None, chave=None):
         if not MAPVIEW_OK:
             mensagem = (
@@ -1611,13 +1893,27 @@ class AccelerometerScreen(BoxLayout):
         topo.add_widget(centralizar)
         layout.add_widget(topo)
 
-        fonte_mapa = MapSource(
-            url="https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-            cache_key="osm_tcc",
-            tile_size=256,
-            image_ext="png",
-            attribution="© OpenStreetMap contributors",
+        linha_provedor = BoxLayout(
+            size_hint_y=None, height=dp(38), spacing=dp(7)
         )
+        linha_provedor.add_widget(Label(
+            text="ESTILO DO MAPA", size_hint_x=None, width=dp(105),
+            font_size=sp(10), bold=True, color=(0.20, 0.29, 0.39, 1),
+            halign="left", valign="middle",
+        ))
+        seletor_provedor = Spinner(
+            text=self._map_provider_name,
+            values=("Padrão (OSM)", "Humanitário (HOT)", "OSM França"),
+            size_hint=(1, 1), font_size=sp(10),
+            background_normal="", background_color=(0.88, 0.92, 0.96, 1),
+            color=(0.10, 0.16, 0.23, 1),
+        )
+        seletor_provedor.bind(text=lambda _spinner, valor: self._alterar_provedor_mapa(valor))
+        self._map_provider_selector = seletor_provedor
+        linha_provedor.add_widget(seletor_provedor)
+        layout.add_widget(linha_provedor)
+
+        fonte_mapa, atribuicao_mapa = self._fonte_mapa_por_nome(self._map_provider_name)
         mapa = MapView(
             map_source=fonte_mapa,
             zoom=17,
@@ -1631,17 +1927,22 @@ class AccelerometerScreen(BoxLayout):
             text=(
                 "1 Amarelo-claro   2 Amarelo-escuro   3 Laranja   "
                 "4 Vermelho   5 Roxo\n"
-                "Nota 0: sem marcador  |  GPS impreciso: posição estimada pela trajetória\n"
-                "© OpenStreetMap contributors"
+                "Nota 0: sem marcador  |  GPS impreciso: posição estimada pela trajetória"
             ),
-            size_hint_y=None,
-            height=dp(54),
-            font_size="10sp",
-            halign="center",
-            valign="middle",
+            size_hint_y=None, height=dp(43), font_size=sp(9),
+            halign="center", valign="middle",
+            color=(0.20, 0.27, 0.36, 1),
         )
         legenda.bind(size=lambda w, size: setattr(w, "text_size", size))
         layout.add_widget(legenda)
+        atribuicao_label = Label(
+            text=atribuicao_mapa, size_hint_y=None, height=dp(18),
+            font_size=sp(9), halign="center", valign="middle",
+            color=(0.32, 0.39, 0.47, 1),
+        )
+        atribuicao_label.bind(size=lambda w, size: setattr(w, "text_size", size))
+        self._map_attribution_label = atribuicao_label
+        layout.add_widget(atribuicao_label)
 
         popup = Popup(
             title=titulo,
@@ -2110,6 +2411,8 @@ class AccelerometerScreen(BoxLayout):
 
             timestamp = time.time()
             tempo = timestamp - self.inicio_gravacao
+            if energia is not None:
+                self._registrar_dado_grafico(tempo, energia)
             gps_age = (
                 time.monotonic() - self.gps_fix_monotonic
                 if self.gps_fix_monotonic is not None else None
@@ -2349,6 +2652,12 @@ class AccelerometerScreen(BoxLayout):
             self.iniciar_gravacao(modo="completa")
 
     def disable_sensor(self):
+        # Fecha o gráfico e cancela suas atualizações periódicas.
+        try:
+            if self._graph_popup is not None:
+                self._graph_popup.dismiss()
+        except Exception:
+            self._encerrar_atualizacao_grafico()
         # Primeiro invalida callbacks e remove o listener Java. Isso evita que
         # uma atualização GPS tente alterar o mapa durante o descarregamento.
         self._parar_gps(final=True)
@@ -2365,6 +2674,8 @@ class AccelerometerScreen(BoxLayout):
         self._map_build_index = 0
         self._map_dataset_key = None
         self._map_summary_label = None
+        self._map_provider_selector = None
+        self._map_attribution_label = None
         try:
             if popup is not None:
                 popup.dismiss()

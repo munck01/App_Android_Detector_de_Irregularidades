@@ -27,7 +27,7 @@
             valign: 'middle'
             text_size: self.size
         Label:
-            text: "Detecção de irregularidades"
+            text: "Detector de Irregularidades"
             font_size: '21sp'
             bold: True
             color: 0.94, 0.97, 1, 1
@@ -191,11 +191,20 @@
     BoxLayout:
         size_hint_y: None
         height: dp(44)
-        spacing: dp(8)
+        spacing: dp(6)
+        Button:
+            id: btn_grafico
+            text: "GRÁFICO"
+            font_size: '10sp'
+            bold: True
+            background_normal: ''
+            background_down: ''
+            background_color: 0.08, 0.48, 0.43, 1
+            on_release: root.abrir_grafico()
         Button:
             id: btn_mapa
             text: "VER MAPA"
-            font_size: '11sp'
+            font_size: '10sp'
             bold: True
             background_normal: ''
             background_down: ''
@@ -203,8 +212,8 @@
             on_release: root.abrir_mapa()
         Button:
             id: btn_mapa_csv
-            text: "MAPA DE CSV SALVO"
-            font_size: '11sp'
+            text: "MAPA CSV"
+            font_size: '10sp'
             bold: True
             background_normal: ''
             background_down: ''

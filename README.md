@@ -1,4 +1,15 @@
-# Teste Acelerometro — v2.6.14 Importação flexível de CSV e ajustes de interface
+# Detector de Irregularidades — v2.7.0
+
+## Alterações da versão 2.7.0
+- Adicionada visualização de energia ao longo do tempo, com limites de intensidade destacados.
+- O gráfico utiliza o Canvas do Kivy e mantém uma quantidade limitada de pontos em memória; o CSV continua registrando as amostras originais sem alterações.
+- Adicionado seletor de estilo do mapa: OpenStreetMap padrão, estilo humanitário HOT e estilo OSM França.
+- Mantido o OpenStreetMap padrão como opção inicial e incluída a atribuição correspondente ao provedor selecionado.
+- Configurado um User-Agent que identifica o aplicativo nas solicitações de tiles do MapView.
+- Atualizado o nome exibido do aplicativo para Detector de Irregularidades.
+- Mantidos o processamento 10/5, os limites de classificação, o GPS, a correção local de trajetória e o formato do CSV.
+
+# Detector de Irregularidades — v2.6.14 Importação flexível de CSV e ajustes de interface
 
 ## Alterações da versão 2.6.14
 - Botão **VOLTAR** do mapa padronizado para ter as mesmas dimensões, tipografia e cor do botão **CENTRAR GPS**.
@@ -120,6 +131,14 @@ O formulário inicia com velocidade planejada de 40 km/h. Essa velocidade é uma
 - A correção da trajetória é local e funciona sem conexão. O mapa visual usa tiles do OpenStreetMap e precisa de internet para carregar o fundo cartográfico.
 
 Esta versão faz correção local da trajetória por interpolação temporal, não encaixe geométrico (map matching) sobre o eixo real das ruas. Portanto, não garante que todos os marcadores fiquem exatamente sobre o centro das ruas.
+
+
+### Estilos de mapa disponíveis (v2.7.0)
+- **Padrão (OSM):** camada padrão do OpenStreetMap.
+- **Humanitário (HOT):** estilo cartográfico Humanitarian OpenStreetMap Team.
+- **OSM França:** variante cartográfica do OpenStreetMap França.
+
+O estilo pode ser alterado pelo seletor na própria janela do mapa. As alternativas usam tiles raster e dependem de conexão à internet; a disponibilidade e o tempo de resposta podem variar conforme o serviço. A atribuição é exibida abaixo do mapa. O aplicativo identifica suas requisições pelo User-Agent `DetectorDeIrregularidades/2.7.0`.
 
 ## Uso e validação
 1. Fixe o celular com segurança e mantenha a mesma posição durante as passagens.
