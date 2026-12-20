@@ -6,9 +6,11 @@ from kivy.uix.button import Button
 from kivy.uix.spinner import Spinner
 from kivy.uix.textinput import TextInput
 from kivy.uix.gridlayout import GridLayout
-from kivy.uix.filechooser import FileChooserListView
+from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.widget import Widget
-from kivy.graphics import Color, Line, Rectangle
+from kivy.uix.image import Image
+from kivy.graphics import Color, RoundedRectangle, Line, Triangle
+from kivy.uix.filechooser import FileChooserListView
 import io
 from kivy.clock import Clock, mainthread
 from kivy.utils import platform
@@ -22,6 +24,8 @@ from datetime import datetime
 from collections import deque
 from kivy.metrics import dp, sp
 from kivy.properties import BooleanProperty
+
+APP_VERSION = "2.7.1"
 
 try:
     from gps_correction import LocalTrajectoryCorrector
@@ -45,123 +49,13 @@ try:
     # genérico da biblioteca MapView (exigência da política do servidor OSM).
     try:
         from kivy_garden.mapview import downloader as _mapview_downloader
-        _mapview_downloader.USER_AGENT = "DetectorDeIrregularidades/2.7.0"
+        _mapview_downloader.USER_AGENT = f"DetectorDeIrregularidades/{APP_VERSION}"
     except Exception:
         pass
     MAPVIEW_OK = True
 except Exception as exc:
     MAPVIEW_IMPORT_ERROR = str(exc)
 
-
-
-class EnergyChart(Widget):
-    """Gráfico leve de energia x tempo, desenhado diretamente pelo Canvas do Kivy."""
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.data = []
-        self._y_labels = []
-        self._x_labels = []
-        for _ in range(6):
-            label = Label(
-                text="0", size_hint=(None, None), size=(dp(38), dp(18)),
-                font_size=sp(9), color=(0.76, 0.81, 0.89, 1),
-                halign="right", valign="middle",
-            )
-            label.text_size = label.size
-            self._y_labels.append(label)
-            self.add_widget(label)
-        for _ in range(3):
-            label = Label(
-                text="0 s", size_hint=(None, None), size=(dp(54), dp(18)),
-                font_size=sp(9), color=(0.76, 0.81, 0.89, 1),
-                halign="center", valign="middle",
-            )
-            label.text_size = label.size
-            self._x_labels.append(label)
-            self.add_widget(label)
-        self.bind(pos=self._redraw, size=self._redraw)
-        self._redraw()
-
-    def set_data(self, data):
-        self.data = list(data or [])
-        self._redraw()
-
-    def _redraw(self, *_args):
-        self.canvas.clear()
-        left = self.x + dp(47)
-        right = self.right - dp(12)
-        bottom = self.y + dp(27)
-        top = self.top - dp(14)
-        plot_w = max(1.0, right - left)
-        plot_h = max(1.0, top - bottom)
-
-        valores = [(float(t), float(e)) for t, e in self.data
-                   if t is not None and e is not None]
-        max_valor = max((e for _, e in valores), default=25.0)
-        y_max = max(25.0, math.ceil(max_valor / 5.0) * 5.0)
-        y_max = max(25.0, y_max)
-
-        with self.canvas:
-            Color(0.035, 0.055, 0.085, 1)
-            Rectangle(pos=self.pos, size=self.size)
-
-            # Grade horizontal e limites de intensidade usados pelo aplicativo.
-            for indice in range(6):
-                valor = y_max * indice / 5.0
-                y = bottom + plot_h * indice / 5.0
-                Color(0.22, 0.28, 0.36, 0.72)
-                Line(points=[left, y, right, y], width=dp(0.65))
-
-            limites = [
-                (5.0, (1.00, 0.92, 0.35, 0.45)),
-                (10.0, (0.87, 0.67, 0.12, 0.48)),
-                (15.0, (0.90, 0.49, 0.18, 0.48)),
-                (20.0, (0.88, 0.30, 0.27, 0.52)),
-                (25.0, (0.65, 0.25, 0.72, 0.58)),
-            ]
-            for limite, cor in limites:
-                if limite <= y_max:
-                    y = bottom + plot_h * limite / y_max
-                    Color(*cor)
-                    Line(points=[left, y, right, y], width=dp(1.0))
-
-            Color(0.55, 0.64, 0.74, 0.95)
-            Line(points=[left, bottom, left, top, right, top], width=dp(0.9))
-            Line(points=[left, bottom, right, bottom], width=dp(0.9))
-
-            if valores:
-                t_min = valores[0][0]
-                t_max = valores[-1][0]
-                if t_max - t_min < 0.001:
-                    t_min -= 0.5
-                    t_max += 0.5
-                pontos = []
-                for tempo, energia in valores:
-                    px = left + ((tempo - t_min) / (t_max - t_min)) * plot_w
-                    py = bottom + max(0.0, min(energia, y_max)) / y_max * plot_h
-                    pontos.extend([px, py])
-                if len(pontos) >= 4:
-                    Color(0.24, 0.88, 0.76, 1)
-                    Line(points=pontos, width=dp(1.65))
-                elif len(pontos) == 2:
-                    Color(0.24, 0.88, 0.76, 1)
-                    Line(points=[pontos[0]-dp(2), pontos[1], pontos[0]+dp(2), pontos[1]], width=dp(2))
-            else:
-                t_min, t_max = 0.0, 1.0
-
-        # Rótulos dos eixos ficam como widgets para manter o texto nítido.
-        for indice, label in enumerate(self._y_labels):
-            valor = y_max * indice / 5.0
-            label.text = f"{valor:.0f}"
-            label.pos = (self.x + dp(3), bottom + plot_h * indice / 5.0 - dp(9))
-            label.text_size = label.size
-        for indice, label in enumerate(self._x_labels):
-            frac = indice / 2.0
-            tempo = t_min + (t_max - t_min) * frac if valores else 0.0
-            label.text = f"{tempo:.0f} s"
-            label.pos = (left + plot_w * frac - dp(27), self.y + dp(2))
-            label.text_size = label.size
 
 
 
@@ -183,8 +77,8 @@ class AccelerometerScreen(BoxLayout):
 
     CORES_NOTAS = {
         0: ("sem marcador", None),
-        1: ("amarelo-claro", "#FFFF66"),
-        2: ("amarelo-escuro", "#DDAA00"),
+        1: ("verde", "#2ECC71"),
+        2: ("amarelo", "#F1C40F"),
         3: ("laranja", "#E67E22"),
         4: ("vermelho", "#E74C3C"),
         5: ("roxo", "#800080"),
@@ -224,14 +118,6 @@ class AccelerometerScreen(BoxLayout):
         self.ultima_energia = None
         self.ultima_nota = None
         self.ultima_cor = ""
-        # Histórico numérico limitado apenas para a visualização do gráfico.
-        self.dados_grafico = []
-        self.MAX_PONTOS_GRAFICO = 4000
-        self._graph_popup = None
-        self._graph_chart = None
-        self._graph_summary = None
-        self._graph_refresh_event = None
-        self._graph_is_open = False
 
         # O CSV guarda todas as amostras; a lista do mapa mantém apenas uma
         # quantidade limitada de pontos para evitar crescimento excessivo de RAM.
@@ -251,9 +137,10 @@ class AccelerometerScreen(BoxLayout):
         self._map_build_event = None
         self._map_generation = 0
         self._map_summary_label = None
-        self._map_provider_selector = None
         self._map_attribution_label = None
-        self._map_provider_name = "Padrão (OSM)"
+        self._map_scale_label = None
+        self._map_scale_bar = None
+        self._map_scale_event = None
         self._map_current_title = "Mapa de irregularidade do pavimento"
         self._pontos_csv_importado = []
         self._csv_picker_activity = None
@@ -1102,7 +989,6 @@ class AccelerometerScreen(BoxLayout):
         self.ultima_energia = None
         self.ultima_nota = None
         self.ultima_cor = ""
-        self.dados_grafico = []
         try:
             self.ids.lbl_energia.text = "Energia: aguardando janela inicial"
             self.ids.lbl_classificacao.text = "Nota: --"
@@ -1172,102 +1058,6 @@ class AccelerometerScreen(BoxLayout):
         else:
             self.ids.lbl_classificacao.color = (0.90, 0.94, 1, 1)
 
-    # ---------- GRÁFICO DA COLETA ----------
-    def _registrar_dado_grafico(self, tempo, energia):
-        """Guarda somente os pares tempo/energia válidos, sem alterar o CSV."""
-        try:
-            self.dados_grafico.append((float(tempo), float(energia)))
-            if len(self.dados_grafico) > self.MAX_PONTOS_GRAFICO:
-                # Reduz gradualmente a densidade para manter o gráfico leve em coletas longas.
-                self.dados_grafico = self.dados_grafico[::2]
-        except (TypeError, ValueError):
-            pass
-
-    def _atualizar_grafico_ui(self, *_args):
-        if self._graph_popup is None or self._graph_chart is None:
-            return False
-        if not self._graph_is_open:
-            self._encerrar_atualizacao_grafico()
-            return False
-        dados = self.dados_grafico
-        self._graph_chart.set_data(dados)
-        if not dados:
-            self._graph_summary.text = "Nenhuma energia válida registrada nesta coleta."
-        else:
-            ultimo_tempo, ultima_energia = dados[-1]
-            self._graph_summary.text = (
-                f"{len(dados)} pontos exibidos  |  "
-                f"Última energia: {ultima_energia:.2f}  |  "
-                f"Tempo: {ultimo_tempo:.1f} s"
-            )
-        return True
-
-    def _encerrar_atualizacao_grafico(self):
-        if self._graph_refresh_event is not None:
-            try:
-                self._graph_refresh_event.cancel()
-            except Exception:
-                pass
-        self._graph_refresh_event = None
-        self._graph_is_open = False
-        self._graph_popup = None
-        self._graph_chart = None
-        self._graph_summary = None
-
-    def abrir_grafico(self):
-        """Abre energia x tempo da coleta atual ou da última coleta da sessão."""
-        if self._graph_popup is not None and self._graph_is_open:
-            self._atualizar_grafico_ui()
-            return
-
-        layout = BoxLayout(
-            orientation="vertical", spacing=dp(8), padding=(dp(10), dp(9))
-        )
-        resumo = Label(
-            text="Preparando gráfico...", size_hint_y=None, height=dp(34),
-            font_size=sp(11), color=(0.16, 0.23, 0.31, 1),
-            halign="center", valign="middle",
-        )
-        resumo.bind(size=lambda w, size: setattr(w, "text_size", size))
-        layout.add_widget(resumo)
-
-        grafico = EnergyChart(size_hint=(1, 1))
-        layout.add_widget(grafico)
-
-        explicacao = Label(
-            text=(
-                "Energia = soma dos quadrados das últimas 5 amostras corrigidas.\n"
-                "Linhas coloridas: limites das notas 1 a 5."
-            ),
-            size_hint_y=None, height=dp(42), font_size=sp(10),
-            color=(0.30, 0.37, 0.46, 1), halign="center", valign="middle",
-        )
-        explicacao.bind(size=lambda w, size: setattr(w, "text_size", size))
-        layout.add_widget(explicacao)
-
-        fechar = Button(
-            text="FECHAR", size_hint_y=None, height=dp(44),
-            font_size=sp(12), bold=True,
-            background_normal="", background_down="",
-            background_color=(0.12, 0.39, 0.52, 1),
-        )
-        layout.add_widget(fechar)
-
-        popup = Popup(
-            title="Energia ao longo da coleta", content=layout,
-            size_hint=(0.98, 0.92), auto_dismiss=True,
-        )
-        self._graph_popup = popup
-        self._graph_chart = grafico
-        self._graph_summary = resumo
-        self._graph_is_open = True
-        fechar.bind(on_release=lambda *_: popup.dismiss())
-        popup.bind(on_dismiss=lambda *_: self._encerrar_atualizacao_grafico())
-        popup.open()
-        self._atualizar_grafico_ui()
-        self._graph_refresh_event = Clock.schedule_interval(
-            self._atualizar_grafico_ui, 0.5
-        )
 
     # ---------- MAPA ----------
     def _limpar_pontos_mapa(self):
@@ -1294,16 +1084,20 @@ class AccelerometerScreen(BoxLayout):
         self._atualizar_resumo_mapa()
 
     def _cor_arquivo_marcador(self, nota):
+        """Imagem em resolução original, usada no indicador dos detalhes."""
         return os.path.join(os.path.dirname(__file__), f"marcador_nota_{int(nota)}.png")
+
+    def _cor_arquivo_marcador_mapa(self, nota):
+        """Ícone compacto. O MapMarker ajusta seu tamanho ao texture_size da imagem."""
+        return os.path.join(os.path.dirname(__file__), f"marcador_mapa_nota_{int(nota)}.png")
 
     def _criar_marcador(self, latitude, longitude, nota, ponto=None):
         marker = MapMarker(
             lat=float(latitude),
             lon=float(longitude),
-            source=self._cor_arquivo_marcador(nota),
+            source=self._cor_arquivo_marcador_mapa(nota),
             anchor_x=0.5,
             anchor_y=0.5,
-            size=(dp(20), dp(20)),
         )
         if ponto is not None:
             # MapMarker possui ButtonBehavior; o toque abre apenas uma janela
@@ -1400,6 +1194,21 @@ class AccelerometerScreen(BoxLayout):
                 padding=dp(12),
                 spacing=dp(7),
             )
+            linha_indicador = BoxLayout(
+                orientation="horizontal",
+                size_hint_y=None,
+                height=dp(52),
+            )
+            linha_indicador.add_widget(Widget())
+            indicador_nota = Image(
+                source=self._cor_arquivo_marcador(nota),
+                size_hint=(None, None),
+                size=(dp(44), dp(44)),
+            )
+            linha_indicador.add_widget(indicador_nota)
+            linha_indicador.add_widget(Widget())
+            conteudo.add_widget(linha_indicador)
+
             cabecalho = Label(
                 text=f"NOTA {nota}",
                 color=cor_nota,
@@ -1730,6 +1539,71 @@ class AccelerometerScreen(BoxLayout):
             return False
         return True
 
+    @staticmethod
+    def _mercator_y_normalizado(latitude):
+        """Converte latitude em coordenada Y normalizada da projeção Web Mercator."""
+        latitude = max(-85.05112878, min(85.05112878, float(latitude)))
+        phi = math.radians(latitude)
+        return (1.0 - math.asinh(math.tan(phi)) / math.pi) / 2.0
+
+    def _enquadrar_mapa_nos_pontos(self, pontos=None):
+        """Centraliza e ajusta o zoom para enquadrar o conjunto de pontos."""
+        mapa = self._map_view
+        if mapa is None:
+            return
+        pontos = self._map_points_source if pontos is None else pontos
+        coordenadas = []
+        for ponto in (pontos or []):
+            try:
+                lat = float(ponto.get("lat"))
+                lon = float(ponto.get("lon"))
+                if math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180:
+                    coordenadas.append((lat, lon))
+            except (TypeError, ValueError, AttributeError):
+                continue
+
+        if not coordenadas:
+            if self.gps_lat is not None and self.gps_lon is not None:
+                try:
+                    mapa.center_on(float(self.gps_lat), float(self.gps_lon))
+                    mapa.zoom = 17
+                except Exception:
+                    pass
+            return
+
+        latitudes = [item[0] for item in coordenadas]
+        longitudes = [item[1] for item in coordenadas]
+        centro_lat = (min(latitudes) + max(latitudes)) / 2.0
+        centro_lon = (min(longitudes) + max(longitudes)) / 2.0
+
+        zoom = 17
+        if len(coordenadas) > 1 and mapa.width > dp(80) and mapa.height > dp(80):
+            largura_normalizada = max((max(longitudes) - min(longitudes)) / 360.0, 1e-9)
+            y_values = [self._mercator_y_normalizado(lat) for lat in latitudes]
+            altura_normalizada = max(max(y_values) - min(y_values), 1e-9)
+
+            largura_util = max(dp(80), mapa.width - dp(64))
+            altura_util = max(dp(80), mapa.height - dp(96))
+            zoom_x = math.log2(largura_util / (256.0 * largura_normalizada))
+            zoom_y = math.log2(altura_util / (256.0 * altura_normalizada))
+            # Um nível de zoom de folga evita que os pontos extremos encostem
+            # nas bordas do mapa depois que os tiles forem carregados.
+            zoom = int(math.floor(min(zoom_x, zoom_y)) - 1)
+            zoom = max(3, min(18, zoom))
+
+        try:
+            mapa.center_on(centro_lat, centro_lon)
+            mapa.zoom = zoom
+            # Reaplica o centro após o primeiro ciclo de layout do MapView.
+            Clock.schedule_once(
+                lambda _dt, lat=centro_lat, lon=centro_lon: (
+                    mapa.center_on(lat, lon) if self._map_view is mapa else None
+                ),
+                0.20,
+            )
+        except Exception:
+            pass
+
     def _trocar_conjunto_mapa(self, pontos, chave, titulo):
         self._cancelar_lote_marcadores()
         if self._map_view is not None:
@@ -1746,12 +1620,11 @@ class AccelerometerScreen(BoxLayout):
         self._map_current_title = titulo
         if self._map_popup is not None:
             self._map_popup.title = titulo
-        if self._map_view is not None and pontos:
-            try:
-                centro = pontos[len(pontos) // 2]
-                self._map_view.center_on(float(centro["lat"]), float(centro["lon"]))
-            except Exception:
-                pass
+        if self._map_view is not None:
+            Clock.schedule_once(
+                lambda _dt, dados=pontos: self._enquadrar_mapa_nos_pontos(dados),
+                0.25,
+            )
         self._atualizar_resumo_mapa()
 
     def fechar_mapa(self):
@@ -1765,57 +1638,121 @@ class AccelerometerScreen(BoxLayout):
                 self._map_is_open = False
                 self._cancelar_lote_marcadores()
 
-    # ---------- PROVEDORES DE MAPA ----------
-    @staticmethod
-    def _fonte_mapa_por_nome(nome):
-        provedores = {
-            "Padrão (OSM)": {
-                "url": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-                "cache_key": "detector_osm_standard",
-                "attribution": "© OpenStreetMap contributors",
-                "subdomains": "abc",
-            },
-            "Humanitário (HOT)": {
-                "url": "https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png",
-                "cache_key": "detector_osm_hot",
-                "attribution": "© OpenStreetMap contributors · Humanitarian OpenStreetMap Team (HOT)",
-                "subdomains": "abc",
-            },
-            "OSM França": {
-                "url": "https://{s}.tile.openstreetmap.fr/osmfr/{z}/{x}/{y}.png",
-                "cache_key": "detector_osm_fr",
-                "attribution": "© OpenStreetMap contributors · estilo OSM França",
-                "subdomains": "abc",
-            },
-        }
-        cfg = provedores.get(nome, provedores["Padrão (OSM)"])
-        fonte = MapSource(
-            url=cfg["url"], cache_key=cfg["cache_key"],
-            min_zoom=0, max_zoom=19, tile_size=256,
-            image_ext="png", attribution=cfg["attribution"],
-            subdomains=cfg["subdomains"],
+    def _configurar_fundo_overlay_mapa(self, widget, cor):
+        """Aplica um fundo discreto aos elementos sobrepostos ao mapa."""
+        with widget.canvas.before:
+            Color(*cor)
+            fundo = RoundedRectangle(
+                pos=widget.pos, size=widget.size, radius=[dp(7)]
+            )
+        widget.bind(
+            pos=lambda instancia, valor: setattr(fundo, "pos", valor),
+            size=lambda instancia, valor: setattr(fundo, "size", valor),
         )
-        return fonte, cfg["attribution"]
 
-    def _alterar_provedor_mapa(self, nome):
-        if nome not in ("Padrão (OSM)", "Humanitário (HOT)", "OSM França"):
-            return
-        self._map_provider_name = nome
+    @staticmethod
+    def _formatar_distancia_escala(distancia_m):
+        if distancia_m >= 1000:
+            return f"{distancia_m / 1000.0:.0f} km"
+        return f"{distancia_m:.0f} m"
+
+    def _atualizar_escala_mapa(self, *_args):
+        """Atualiza a escala medindo coordenadas reais no MapView."""
         mapa = self._map_view
-        if mapa is None:
+        etiqueta = self._map_scale_label
+        barra = self._map_scale_bar
+        if mapa is None or etiqueta is None or barra is None:
             return
         try:
-            fonte, atribuicao = self._fonte_mapa_por_nome(nome)
-            mapa.map_source = fonte
-            if self._map_attribution_label is not None:
-                self._map_attribution_label.text = atribuicao
-            if self._map_summary_label is not None:
-                self._atualizar_resumo_mapa()
-        except Exception as exc:
+            largura_maxima = max(dp(25), min(barra.width - dp(8), dp(112)))
+            x0 = barra.x + dp(3)
+            y = barra.y + barra.height * 0.5
+            # Coordenadas de consulta são locais ao MapView. A escala fica no
+            # canto inferior esquerdo, portanto medimos nessa mesma região.
+            x_mapa = dp(16)
+            y_mapa = dp(21)
+            coord_inicio = mapa.get_latlon_at(x_mapa, y_mapa)
+            coord_fim = mapa.get_latlon_at(x_mapa + largura_maxima, y_mapa)
+            lat1, lon1 = float(coord_inicio.lat), float(coord_inicio.lon)
+            lat2, lon2 = float(coord_fim.lat), float(coord_fim.lon)
+            raio = 6371008.8
+            phi1, phi2 = math.radians(lat1), math.radians(lat2)
+            dphi = math.radians(lat2 - lat1)
+            dlambda = math.radians(lon2 - lon1)
+            a = (
+                math.sin(dphi / 2.0) ** 2
+                + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+            )
+            distancia_janela = 2.0 * raio * math.asin(min(1.0, math.sqrt(a)))
+            metros_por_dp = distancia_janela / largura_maxima
+            if not math.isfinite(metros_por_dp) or metros_por_dp <= 0:
+                return
+            distancia_maxima = largura_maxima * metros_por_dp
+            expoente = int(math.floor(math.log10(distancia_maxima)))
+            candidatos = [
+                fator * (10 ** e)
+                for e in range(expoente - 1, expoente + 2)
+                for fator in (1, 2, 5)
+            ]
+            distancia = max(
+                (valor for valor in candidatos if valor <= distancia_maxima),
+                default=10 ** max(-3, expoente - 1),
+            )
+            largura_linha = max(dp(5), distancia / metros_por_dp)
+            largura_linha = min(largura_linha, largura_maxima)
+
+            etiqueta.text = self._formatar_distancia_escala(distancia)
+            barra.canvas.clear()
+            x1 = x0 + largura_linha
+            altura_traco = dp(5)
+            with barra.canvas:
+                Color(0.08, 0.12, 0.17, 1)
+                Line(points=[x0, y, x1, y], width=dp(2))
+                Line(points=[x0, y - altura_traco, x0, y + altura_traco], width=dp(1.5))
+                Line(points=[x1, y - altura_traco, x1, y + altura_traco], width=dp(1.5))
+        except Exception:
+            # A falha na atualização da escala não deve impedir a navegação no mapa.
+            return
+
+    def _atualizar_escala_mapa_periodica(self, _dt):
+        if not self._map_is_open:
+            self._map_scale_event = None
+            return False
+        self._atualizar_escala_mapa()
+        return True
+
+    def _iniciar_atualizacao_escala_mapa(self):
+        if self._map_scale_event is not None:
+            self._map_scale_event.cancel()
+        self._atualizar_escala_mapa()
+        self._map_scale_event = Clock.schedule_interval(
+            self._atualizar_escala_mapa_periodica, 0.35
+        )
+
+    def _parar_atualizacao_escala_mapa(self):
+        if self._map_scale_event is not None:
             try:
-                self.ids.lbl_registro.text = f"Não foi possível trocar o mapa-base: {exc}"
+                self._map_scale_event.cancel()
             except Exception:
                 pass
+            self._map_scale_event = None
+
+    # ---------- MAPA PADRÃO (OPENSTREETMAP) ----------
+    @staticmethod
+    def _fonte_mapa_padrao():
+        """Retorna exclusivamente a camada padrão do OpenStreetMap."""
+        atribuicao = "© OpenStreetMap contributors"
+        fonte = MapSource(
+            url="https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+            cache_key="detector_osm_standard",
+            min_zoom=0,
+            max_zoom=19,
+            tile_size=256,
+            image_ext="png",
+            attribution=atribuicao,
+            subdomains="abc",
+        )
+        return fonte, atribuicao
 
     def abrir_mapa(self, pontos=None, titulo=None, chave=None):
         if not MAPVIEW_OK:
@@ -1844,6 +1781,11 @@ class AccelerometerScreen(BoxLayout):
                 self._trocar_conjunto_mapa(pontos, chave, titulo)
             self._map_is_open = True
             self._map_popup.open()
+            self._iniciar_atualizacao_escala_mapa()
+            Clock.schedule_once(
+                lambda _dt, dados=pontos: self._enquadrar_mapa_nos_pontos(dados),
+                0.25,
+            )
             Clock.schedule_once(lambda dt: self._iniciar_lote_marcadores(), 0.25)
             return
 
@@ -1893,39 +1835,100 @@ class AccelerometerScreen(BoxLayout):
         topo.add_widget(centralizar)
         layout.add_widget(topo)
 
-        linha_provedor = BoxLayout(
-            size_hint_y=None, height=dp(38), spacing=dp(7)
-        )
-        linha_provedor.add_widget(Label(
-            text="ESTILO DO MAPA", size_hint_x=None, width=dp(105),
-            font_size=sp(10), bold=True, color=(0.20, 0.29, 0.39, 1),
-            halign="left", valign="middle",
-        ))
-        seletor_provedor = Spinner(
-            text=self._map_provider_name,
-            values=("Padrão (OSM)", "Humanitário (HOT)", "OSM França"),
-            size_hint=(1, 1), font_size=sp(10),
-            background_normal="", background_color=(0.88, 0.92, 0.96, 1),
-            color=(0.10, 0.16, 0.23, 1),
-        )
-        seletor_provedor.bind(text=lambda _spinner, valor: self._alterar_provedor_mapa(valor))
-        self._map_provider_selector = seletor_provedor
-        linha_provedor.add_widget(seletor_provedor)
-        layout.add_widget(linha_provedor)
-
-        fonte_mapa, atribuicao_mapa = self._fonte_mapa_por_nome(self._map_provider_name)
+        fonte_mapa, atribuicao_mapa = self._fonte_mapa_padrao()
+        area_mapa = FloatLayout()
         mapa = MapView(
             map_source=fonte_mapa,
             zoom=17,
             lat=float(centro_lat),
             lon=float(centro_lon),
+            size_hint=(1, 1),
+            pos_hint={"x": 0, "y": 0},
         )
         self._map_view = mapa
-        layout.add_widget(mapa)
+        area_mapa.add_widget(mapa)
+
+        # Indicador fixo de orientação: o mapa OSM é apresentado com o norte
+        # para cima, sem rotação da visualização.
+        bussola = BoxLayout(
+            orientation="vertical",
+            size_hint=(None, None),
+            size=(dp(43), dp(54)),
+            padding=(dp(3), dp(2)),
+            spacing=0,
+            pos_hint={"right": 0.985, "top": 0.985},
+        )
+        self._configurar_fundo_overlay_mapa(bussola, (1, 1, 1, 0.92))
+        norte = Label(
+            text="N", font_size=sp(13), bold=True,
+            color=(0.08, 0.12, 0.17, 1),
+            size_hint_y=None, height=dp(19),
+        )
+        seta_norte = Widget()
+        def desenhar_seta_norte(widget, *_args):
+            widget.canvas.clear()
+            cx = widget.x + widget.width * 0.5
+            base_y = widget.y + widget.height * 0.18
+            ponta_y = widget.y + widget.height * 0.88
+            meia_largura = min(dp(7), widget.width * 0.22)
+            with widget.canvas:
+                Color(0.12, 0.39, 0.52, 1)
+                Line(
+                    points=[cx, base_y, cx, ponta_y - dp(7)],
+                    width=dp(2),
+                    cap="round",
+                )
+                Triangle(points=[
+                    cx, ponta_y,
+                    cx - meia_largura, ponta_y - dp(12),
+                    cx + meia_largura, ponta_y - dp(12),
+                ])
+        seta_norte.bind(pos=desenhar_seta_norte, size=desenhar_seta_norte)
+        Clock.schedule_once(lambda _dt: desenhar_seta_norte(seta_norte), 0)
+        bussola.add_widget(norte)
+        bussola.add_widget(seta_norte)
+        area_mapa.add_widget(bussola)
+
+        # Escala gráfica recalculada de acordo com o zoom e a latitude central.
+        painel_escala = BoxLayout(
+            orientation="vertical",
+            size_hint=(None, None),
+            size=(dp(145), dp(42)),
+            padding=(dp(7), dp(3)),
+            spacing=dp(1),
+            pos_hint={"x": 0.02, "y": 0.02},
+        )
+        self._configurar_fundo_overlay_mapa(painel_escala, (1, 1, 1, 0.92))
+        self._map_scale_label = Label(
+            text="",
+            font_size=sp(10), bold=True,
+            color=(0.08, 0.12, 0.17, 1),
+            halign="left", valign="middle",
+            size_hint_y=None, height=dp(17),
+        )
+        self._map_scale_label.bind(
+            size=lambda w, size: setattr(w, "text_size", size)
+        )
+        self._map_scale_bar = Widget(
+            size_hint_y=None, height=dp(14)
+        )
+        painel_escala.add_widget(self._map_scale_label)
+        painel_escala.add_widget(self._map_scale_bar)
+        area_mapa.add_widget(painel_escala)
+        layout.add_widget(area_mapa)
+
+        mapa.bind(
+            zoom=lambda *_: Clock.schedule_once(lambda dt: self._atualizar_escala_mapa(), 0),
+            lat=lambda *_: Clock.schedule_once(lambda dt: self._atualizar_escala_mapa(), 0),
+            size=lambda *_: Clock.schedule_once(lambda dt: self._atualizar_escala_mapa(), 0),
+            on_map_relocated=lambda *_: Clock.schedule_once(
+                lambda dt: self._atualizar_escala_mapa(), 0
+            ),
+        )
 
         legenda = Label(
             text=(
-                "1 Amarelo-claro   2 Amarelo-escuro   3 Laranja   "
+                "1 Verde   2 Amarelo   3 Laranja   "
                 "4 Vermelho   5 Roxo\n"
                 "Nota 0: sem marcador  |  GPS impreciso: posição estimada pela trajetória"
             ),
@@ -1965,12 +1968,18 @@ class AccelerometerScreen(BoxLayout):
             # reutiliza os widgets; se a carga ainda não terminou, ela é pausada.
             self._map_is_open = False
             self._cancelar_lote_marcadores()
+            self._parar_atualizacao_escala_mapa()
 
         popup.bind(on_dismiss=ao_fechar)
         voltar.bind(on_release=lambda *_: self.fechar_mapa())
         self._map_is_open = True
         popup.open()
+        self._iniciar_atualizacao_escala_mapa()
         self._atualizar_resumo_mapa()
+        Clock.schedule_once(
+            lambda _dt, dados=pontos: self._enquadrar_mapa_nos_pontos(dados),
+            0.35,
+        )
         Clock.schedule_once(lambda dt: self._iniciar_lote_marcadores(), 0.25)
 
     # ---------- IMPORTAÇÃO DE CSV PARA MAPA ----------
@@ -2411,8 +2420,6 @@ class AccelerometerScreen(BoxLayout):
 
             timestamp = time.time()
             tempo = timestamp - self.inicio_gravacao
-            if energia is not None:
-                self._registrar_dado_grafico(tempo, energia)
             gps_age = (
                 time.monotonic() - self.gps_fix_monotonic
                 if self.gps_fix_monotonic is not None else None
@@ -2652,12 +2659,6 @@ class AccelerometerScreen(BoxLayout):
             self.iniciar_gravacao(modo="completa")
 
     def disable_sensor(self):
-        # Fecha o gráfico e cancela suas atualizações periódicas.
-        try:
-            if self._graph_popup is not None:
-                self._graph_popup.dismiss()
-        except Exception:
-            self._encerrar_atualizacao_grafico()
         # Primeiro invalida callbacks e remove o listener Java. Isso evita que
         # uma atualização GPS tente alterar o mapa durante o descarregamento.
         self._parar_gps(final=True)
@@ -2674,8 +2675,11 @@ class AccelerometerScreen(BoxLayout):
         self._map_build_index = 0
         self._map_dataset_key = None
         self._map_summary_label = None
-        self._map_provider_selector = None
         self._map_attribution_label = None
+        self._parar_atualizacao_escala_mapa()
+        self._map_scale_label = None
+        self._map_scale_bar = None
+        self._map_scale_event = None
         try:
             if popup is not None:
                 popup.dismiss()
