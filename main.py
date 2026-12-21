@@ -9,7 +9,7 @@ from kivy.uix.gridlayout import GridLayout
 from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.widget import Widget
 from kivy.uix.image import Image
-from kivy.graphics import Color, RoundedRectangle, Line, Triangle
+from kivy.graphics import Color, RoundedRectangle, Line, Triangle, Ellipse
 from kivy.uix.filechooser import FileChooserListView
 import io
 from kivy.clock import Clock, mainthread
@@ -1083,19 +1083,15 @@ class AccelerometerScreen(BoxLayout):
         self._map_build_index = 0
         self._atualizar_resumo_mapa()
 
-    def _cor_arquivo_marcador(self, nota):
-        """Imagem em resolução original, usada no indicador dos detalhes."""
-        return os.path.join(os.path.dirname(__file__), f"marcador_nota_{int(nota)}.png")
-
-    def _cor_arquivo_marcador_mapa(self, nota):
-        """Ícone compacto. O MapMarker ajusta seu tamanho ao texture_size da imagem."""
+    def _arquivo_marcador_nota(self, nota):
+        """Único ícone compacto de cada nota, reutilizado no mapa e nos detalhes."""
         return os.path.join(os.path.dirname(__file__), f"marcador_mapa_nota_{int(nota)}.png")
 
     def _criar_marcador(self, latitude, longitude, nota, ponto=None):
         marker = MapMarker(
             lat=float(latitude),
             lon=float(longitude),
-            source=self._cor_arquivo_marcador_mapa(nota),
+            source=self._arquivo_marcador_nota(nota),
             anchor_x=0.5,
             anchor_y=0.5,
         )
@@ -1191,19 +1187,19 @@ class AccelerometerScreen(BoxLayout):
 
             conteudo = BoxLayout(
                 orientation="vertical",
-                padding=dp(12),
-                spacing=dp(7),
+                padding=(dp(10), dp(8)),
+                spacing=dp(4),
             )
             linha_indicador = BoxLayout(
                 orientation="horizontal",
                 size_hint_y=None,
-                height=dp(52),
+                height=dp(24),
             )
             linha_indicador.add_widget(Widget())
             indicador_nota = Image(
-                source=self._cor_arquivo_marcador(nota),
+                source=self._arquivo_marcador_nota(nota),
                 size_hint=(None, None),
-                size=(dp(44), dp(44)),
+                size=(dp(18), dp(18)),
             )
             linha_indicador.add_widget(indicador_nota)
             linha_indicador.add_widget(Widget())
@@ -1213,9 +1209,9 @@ class AccelerometerScreen(BoxLayout):
                 text=f"NOTA {nota}",
                 color=cor_nota,
                 bold=True,
-                font_size="21sp",
+                font_size="18sp",
                 size_hint_y=None,
-                height=dp(34),
+                height=dp(27),
             )
             conteudo.add_widget(cabecalho)
 
@@ -1232,12 +1228,12 @@ class AccelerometerScreen(BoxLayout):
             ]
             detalhes = GridLayout(
                 cols=1,
-                spacing=dp(3),
+                spacing=dp(2),
                 size_hint_y=None,
-                row_default_height=dp(33),
+                row_default_height=dp(29),
                 row_force_default=True,
             )
-            detalhes.height = dp(len(linhas) * 33 + (len(linhas) - 1) * 3)
+            detalhes.height = dp(len(linhas) * 29 + (len(linhas) - 1) * 2)
             for rotulo, valor in linhas:
                 linha = BoxLayout(orientation="horizontal", spacing=dp(6))
                 label_rotulo = Label(
@@ -1266,15 +1262,18 @@ class AccelerometerScreen(BoxLayout):
             fechar = Button(
                 text="FECHAR",
                 size_hint_y=None,
-                height=dp(43),
+                height=dp(38),
                 background_normal="",
                 background_color=(0.16, 0.43, 0.63, 1),
             )
             conteudo.add_widget(fechar)
+            # Altura próxima à soma dos elementos, evitando a grande área vazia
+            # que existia na janela anterior.
             popup = Popup(
                 title="Detalhes do ponto",
                 content=conteudo,
-                size_hint=(0.94, 0.82),
+                size_hint=(0.94, None),
+                height=min(dp(445), Window.height * 0.88),
                 auto_dismiss=True,
             )
             fechar.bind(on_release=lambda *_: popup.dismiss())
@@ -1926,17 +1925,68 @@ class AccelerometerScreen(BoxLayout):
             ),
         )
 
-        legenda = Label(
-            text=(
-                "1 Verde   2 Amarelo   3 Laranja   "
-                "4 Vermelho   5 Roxo\n"
-                "Nota 0: sem marcador  |  GPS impreciso: posição estimada pela trajetória"
-            ),
-            size_hint_y=None, height=dp(43), font_size=sp(9),
-            halign="center", valign="middle",
-            color=(0.20, 0.27, 0.36, 1),
+        legenda = BoxLayout(
+            orientation="vertical",
+            size_hint_y=None,
+            height=dp(57),
+            padding=(dp(7), dp(4)),
+            spacing=dp(2),
         )
-        legenda.bind(size=lambda w, size: setattr(w, "text_size", size))
+        self._configurar_fundo_overlay_mapa(legenda, (1, 1, 1, 0.97))
+
+        linha_cores = BoxLayout(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(24),
+            spacing=dp(2),
+        )
+        for numero, (nome, hexadecimal) in sorted(self.CORES_NOTAS.items()):
+            if numero == 0 or not hexadecimal:
+                continue
+            item = BoxLayout(
+                orientation="horizontal",
+                size_hint_x=1,
+                spacing=dp(3),
+            )
+            bolinha = Widget(size_hint=(None, None), size=(dp(10), dp(10)))
+            rgba = tuple(int(hexadecimal[i:i + 2], 16) / 255.0 for i in (1, 3, 5)) + (1,)
+            with bolinha.canvas:
+                Color(*rgba)
+                circulo = Ellipse(pos=bolinha.pos, size=bolinha.size)
+            bolinha.bind(
+                pos=lambda widget, valor, forma=circulo: setattr(forma, "pos", valor),
+                size=lambda widget, valor, forma=circulo: setattr(forma, "size", valor),
+            )
+            item.add_widget(bolinha)
+            texto_cor = Label(
+                text=f"{numero} {nome.capitalize()}",
+                color=(0.05, 0.08, 0.12, 1),
+                bold=True,
+                font_size=sp(8.5),
+                halign="left",
+                valign="middle",
+                shorten=True,
+                shorten_from="right",
+            )
+            texto_cor.bind(size=lambda widget, valor: setattr(widget, "text_size", valor))
+            item.add_widget(texto_cor)
+            linha_cores.add_widget(item)
+        legenda.add_widget(linha_cores)
+
+        observacao_legenda = Label(
+            text="Nota 0: sem marcador  |  GPS impreciso: posição estimada pela trajetória",
+            size_hint_y=None,
+            height=dp(19),
+            font_size=sp(8.5),
+            bold=True,
+            halign="center",
+            valign="middle",
+            color=(0.05, 0.08, 0.12, 1),
+        )
+        observacao_legenda.bind(
+            size=lambda widget, valor: setattr(widget, "text_size", valor)
+        )
+        legenda.add_widget(observacao_legenda)
         layout.add_widget(legenda)
         atribuicao_label = Label(
             text=atribuicao_mapa, size_hint_y=None, height=dp(18),

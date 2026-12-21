@@ -58,7 +58,7 @@ O processamento combina as três componentes do acelerômetro em uma magnitude, 
 | 4 | 20 < E ≤ 25 | Vermelho |
 | 5 | E > 25 | Roxo |
 
-As notas representam faixas experimentais de intensidade do sinal processado. A nota 0 não recebe marcador individual no mapa; as notas de 1 a 5 são apresentadas como marcadores coloridos. Os marcadores são exibidos individualmente, em tamanho reduzido para minimizar a sobreposição visual e sem uma linha conectando os pontos. Ao selecionar um marcador, a janela de detalhes também exibe o símbolo colorido correspondente à nota.
+As notas representam faixas experimentais de intensidade do sinal processado. A nota 0 não recebe marcador individual no mapa; as notas de 1 a 5 são apresentadas como marcadores coloridos. Os marcadores são exibidos individualmente, em tamanho reduzido para minimizar a sobreposição visual e sem uma linha conectando os pontos. Ao selecionar um marcador, a janela de detalhes reutiliza o mesmo ícone compacto e a mesma cor correspondente à nota.
 
 ## Mapa e localização
 
