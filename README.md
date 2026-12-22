@@ -11,7 +11,6 @@ O aplicativo apresenta um indicador experimental da intensidade das variações 
 
 > **Segurança no trânsito:** configure o aparelho e inicie a coleta com o veículo estacionado. O condutor não deve manusear o telefone durante o deslocamento. Acompanhe a tela somente por um passageiro ou consulte os registros depois de estacionar em local seguro.
 
-
 ## Instalação
 
 Quando houver uma publicação de versão, o APK correspondente deverá ser disponibilizado na página [Releases do repositório](https://github.com/munck01/App_Android_Detector_de_Irregularidades/releases). Confira o número da versão antes da instalação.
@@ -34,7 +33,7 @@ O projeto está configurado para Android com API mínima 24 e arquitetura arm64-
 ### Realização de uma coleta
 
 1. Toque em **INICIAR COLETA** para começar o registro dos dados.
-2. Durante a coleta, acompanhe a nota e a energia apresentadas na tela principal.
+2. Durante a coleta, acompanhe a nota e a energia apresentadas na tela principal, respeitando as orientações de segurança acima.
 3. Toque em **VER MAPA** para visualizar os marcadores associados às posições geográficas. O mapa utiliza exclusivamente a camada padrão do OpenStreetMap.
 4. Ao terminar o percurso, toque novamente no botão de coleta para finalizá-la.
 5. Toque em **SALVAR CSV** para exportar os registros para a pasta `Downloads/RegistroGPS/`.
@@ -50,7 +49,7 @@ Na tela principal, toque em **MAPA CSV** e selecione um arquivo CSV previamente 
 O processamento combina as três componentes do acelerômetro em uma magnitude, subtrai a média móvel de dez amostras e calcula a soma dos quadrados de cinco amostras consecutivas do sinal resultante. A energia não é normalizada e não corresponde ao cálculo RMS.
 
 | Nota | Intervalo de energia | Cor do marcador |
-|---:|---:|---|
+|---:|---|---|
 | 0 | 0 ≤ E ≤ 5 | Sem marcador |
 | 1 | 5 < E ≤ 10 | Verde |
 | 2 | 10 < E ≤ 15 | Amarelo |
@@ -93,9 +92,25 @@ O indicador deve ser interpretado como ferramenta complementar de monitoramento.
 
 ## Código-fonte e compilação
 
-O código-fonte está disponível em: [GitHub – App_Android_Detector_de_Irregularidades](https://github.com/munck01/App_Android_Detector_de_Irregularidades).
+O código-fonte está disponível em [GitHub – App_Android_Detector_de_Irregularidades](https://github.com/munck01/App_Android_Detector_de_Irregularidades).
 
-O projeto utiliza Python 3.11.9, Kivy 2.3.1, Plyer, Pyjnius e Kivy Garden MapView. Para gerar um APK de depuração em um ambiente configurado com Buildozer, execute os comandos na pasta que contém `buildozer.spec`:
+O projeto utiliza Python 3.11.9 no pacote Android, Kivy 2.3.1, Plyer, Pyjnius e Kivy Garden MapView. A configuração efetiva da compilação é definida no arquivo `buildozer.spec` do projeto.
+
+### Compilação pelo Google Colab
+
+O notebook [Build_APK_Colab.ipynb](./Build_APK_Colab.ipynb) automatiza a preparação do ambiente, a organização do projeto, a compilação em modo debug e o download do APK. Para utilizá-lo:
+
+1. Abra o notebook no Google Colab.
+2. Execute as células na ordem apresentada, ou selecione **Ambiente de execução → Executar tudo**.
+3. Quando solicitado, envie um ZIP do projeto Android contendo `main.py`, `accelerometer.kv`, `buildozer.spec`, `icon.png` e os demais módulos e recursos necessários. O notebook aceita uma pasta interna no ZIP e procura a pasta que contém `main.py`.
+4. Confira os parâmetros exibidos a partir de `buildozer.spec` antes da compilação.
+5. Aguarde a compilação e o download do APK. Se não houver APK, consulte a saída da etapa de compilação para identificar o erro.
+
+A primeira compilação pode demorar e exige acesso à internet para baixar dependências. A limpeza executada pelo notebook remove arquivos temporários de compilações anteriores na sessão do Colab. O APK gerado é de depuração, não um pacote de lançamento assinado para distribuição.
+
+### Compilação em ambiente local
+
+Em um ambiente configurado com Buildozer, execute os comandos na pasta que contém `buildozer.spec`:
 
 ```bash
 buildozer android clean
