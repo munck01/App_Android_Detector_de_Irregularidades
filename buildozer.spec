@@ -1,6 +1,6 @@
 [app]
 title = Detector de Irregularidades
-package.name = teste_acelerometro
+package.name = detectordeirregularidades
 package.domain = org.tcc
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas
